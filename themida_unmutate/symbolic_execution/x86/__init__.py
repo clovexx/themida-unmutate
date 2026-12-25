@@ -67,6 +67,16 @@ def disassemble_and_simplify_functions(
                 logger.warning("Cannot lift block %s (%s); keeping it as is",
                                asm_block_for_ir.loc_key, exc)
                 continue
+            if len(single_ircfg.blocks) > 1:
+                # Miasm splits the IR of instructions such as CMOVcc,
+                # variable-count shifts/rotates, DIV/IDIV or string ops into
+                # extra IR blocks with an internal branch.  The simple
+                # single-instruction simplifier below only looks at the entry
+                # IR block and would lose the rest of the asm block, so keep
+                # such blocks untouched.
+                logger.debug("Block %s has a split IR (%d blocks); keeping as is",
+                             asm_block_for_ir.loc_key, len(single_ircfg.blocks))
+                continue
             ir_blocks.update(single_ircfg.blocks)
 
         # Process IR basic blocks
