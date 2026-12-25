@@ -326,6 +326,70 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+class _ImageSymbolicEngine(SymbolicExecutionEngine):
+    """Symbolic engine that falls back to constant image memory on reads.
+
+    The binary's initialized image contents are known constants; miasm's
+    default symbolic engine treats them as unknown unless explicitly seeded.
+    Reading constant image data (tables, embedded pointers, mutation keys in
+    ``.HB8``/``.rdata``) resolves many opaque predicates.
+    """
+
+    def __init__(self, lifter, image_getbytes=None):
+        super().__init__(lifter)
+        self._image_getbytes = image_getbytes
+        self._image_cache = {}
+
+    def _image_chunk(self, addr: int, size: int):
+        fn = self._image_getbytes
+        if fn is None:
+            return None
+        key = (addr, size)
+        if key in self._image_cache:
+            return self._image_cache[key]
+        try:
+            data = fn(addr, size)
+        except Exception:
+            data = None
+        if data is not None and len(data) == size:
+            self._image_cache[key] = data
+        else:
+            data = None
+        return data
+
+    def mem_read(self, expr):
+        val = super().mem_read(expr)
+        if isinstance(val, m2_expr.ExprInt) or not expr.ptr.is_int():
+            return val
+        nbytes = expr.size // 8
+        addr = int(expr.ptr)
+        if nbytes <= 0:
+            return val
+        if isinstance(val, m2_expr.ExprMem):
+            data = self._image_chunk(addr, nbytes)
+            if data is not None:
+                return m2_expr.ExprInt(int.from_bytes(data, "little"), expr.size)
+            return val
+        # Partially known read (ExprCompose with unknown bytes): fill unknown
+        # bytes from the image when all state bytes are concrete and the rest
+        # can be supplied by the image.
+        if isinstance(val, m2_expr.ExprCompose):
+            out = 0
+            for i in range(nbytes):
+                byte_mem = m2_expr.ExprMem(m2_expr.ExprInt(addr + i, 64), 8)
+                bval = super().mem_read(byte_mem)
+                if bval.is_int():
+                    byte = int(bval) & 0xFF
+                else:
+                    data = self._image_chunk(addr + i, 1)
+                    if data is None:
+                        return val
+                    byte = data[0]
+                out |= byte << (8 * i)
+            return m2_expr.ExprInt(out, expr.size)
+        return val
+
+
 def _parse_int(value) -> int:
     if isinstance(value, int):
         return value
@@ -427,6 +491,17 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     mdis = miasm_ctx.mdis
     lifter = miasm_ctx.lifter
 
+    image_getbytes = None
+    image_mem_opt = overrides.get("image_mem", os.environ.get("THEMIDA_CFG_IMAGE_MEM", "1"))
+    if str(image_mem_opt).lower() not in ("0", "false", "no", "off"):
+        container = getattr(miasm_ctx, "container", None)
+        bin_stream = getattr(container, "bin_stream", None)
+        getbytes = getattr(bin_stream, "getbytes", None)
+        if getbytes is not None:
+            def image_getbytes(addr, size, _getbytes=getbytes):
+                return _getbytes(addr, size)
+    engine_cls = _ImageSymbolicEngine
+
     call_mode = overrides.get("call_mode", os.environ.get("THEMIDA_CFG_CALL_MODE", "return"))
     unknown_policy = overrides.get("unknown_policy", os.environ.get("THEMIDA_CFG_UNKNOWN_POLICY", "both"))
     max_blocks = overrides.get("max_blocks", _env_int("THEMIDA_CFG_MAX_BLOCKS", 2000))
@@ -438,7 +513,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     if unknown_policy not in ("both", "fallthrough", "taken"):
         raise ValueError("invalid unknown_policy %r" % unknown_policy)
 
-    init_se = SymbolicExecutionEngine(lifter)
+    init_se = engine_cls(lifter, image_getbytes=image_getbytes)
     for reg_name, value in init_regs.items():
         size = 64 if reg_name.startswith("R") else 32
         init_se.symbols[m2_expr.ExprId(reg_name, size)] = m2_expr.ExprInt(
@@ -553,7 +628,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             asmcfg_single = AsmCFG(loc_db)
             asmcfg_single.add_block(block)
             ircfg = lifter.new_ircfg_from_asmcfg(asmcfg_single)
-            sb = SymbolicExecutionEngine(lifter)
+            sb = engine_cls(lifter, image_getbytes=image_getbytes)
             sb.set_state(state)
             irblock = ircfg.blocks[block.loc_key]
             assignblks = irblock.assignblks
