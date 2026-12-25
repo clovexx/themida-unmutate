@@ -104,6 +104,19 @@ def asm_resolve_final_in_place(loc_db: LocationDB,
     fallthroughs = _strip_cnext_constraints(loc_db, asmcfg)
     guess_blocks_size(loc_db, asmcfg, dst_interval)
     freeze_original_instructions(asmcfg)
+    # A CALL exposes its own address through the return address it pushes on
+    # the stack.  If a simplified block shrinks, the trailing CALL would move
+    # earlier and any later arithmetic on that return address would see a
+    # different value than the original code (and than the symbolic CFG
+    # builder assumed).  Remember the original CALL offsets and pin them by
+    # inserting NOP padding before the CALL when needed.
+    original_call_offsets = {}
+    for block in asmcfg.blocks:
+        for instr in block.lines:
+            if str(instr).startswith("CALL"):
+                orig_offset = getattr(instr, "offset", None)
+                if orig_offset is not None:
+                    original_call_offsets[(block.loc_key, id(instr))] = orig_offset
     blockChains = m2_asmblock.group_constrained_blocks(asmcfg)
     resolved_blockChains = m2_asmblock.resolve_symbol(blockChains, asmcfg.loc_db, dst_interval)
     m2_asmblock.asmblock_final(mnemo, asmcfg, resolved_blockChains, True)
@@ -117,6 +130,23 @@ def asm_resolve_final_in_place(loc_db: LocationDB,
                 # Empty line
                 continue
             assert len(instr.data) == instr.l
+            orig_call_offset = original_call_offsets.get((block.loc_key, id(instr)))
+            if orig_call_offset is not None and offset < orig_call_offset:
+                gap = orig_call_offset - offset
+                data = instr.data
+                if len(data) == 5 and data[0] == 0xE8:
+                    rel = int.from_bytes(data[1:5], "little", signed=True)
+                    data = data[:1] + (rel - gap).to_bytes(4, "little", signed=True)
+                elif len(data) == 6 and data[0] == 0xFF and data[1] == 0x15:
+                    disp = int.from_bytes(data[2:6], "little", signed=True)
+                    data = data[:2] + (disp - gap).to_bytes(4, "little", signed=True)
+                instr.data = data
+                padding_interval = interval([(offset, offset + gap - 1)])
+                if not (padding_interval & output_interval).empty:
+                    raise RuntimeError("overlapping CALL padding at 0x%X" % int(offset))
+                patches[offset] = b"\x90" * gap
+                output_interval = output_interval.union(padding_interval)
+                offset += gap
             patches[offset] = instr.data
             instruction_interval = interval([(offset, offset + instr.l - 1)])
             if not (instruction_interval & output_interval).empty:
