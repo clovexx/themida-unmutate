@@ -833,6 +833,27 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     for addr in ordered:
         block = blocks_by_addr[addr]
         chosen_offsets = set(edges.get(addr, []))
+        last_line = block.lines[-1] if block.lines else None
+        last_mnemonic = _instruction_mnemonic(last_line) if last_line is not None else ""
+        is_cond_jump = last_mnemonic.startswith("J") and last_mnemonic not in ("JMP", "JMPF")
+        if (is_cond_jump and len(chosen_offsets) == 1 and
+                block_status.get(addr) in ("resolved", "resolved_kb")):
+            # The branch condition was statically resolved.  Replace the
+            # conditional jump with an unconditional JMP so that the rebuilt
+            # code always follows the resolved path and does not depend on
+            # flags that may no longer be computed after simplification.
+            target_off = next(iter(chosen_offsets))
+            target_loc = loc_db.get_or_create_offset_location(target_off)
+            jmp_instr = mdis.arch.fromstring(
+                f"JMP 0x{target_off:x}", loc_db, mdis.attrib
+            )
+            # Keep offset/length metadata consistent for `AsmBlock.get_range()`.
+            jmp_instr.offset = last_line.offset
+            jmp_instr.l = max(5, last_line.l or 0)
+            block.lines = list(block.lines[:-1]) + [jmp_instr]
+            block.bto = {AsmConstraint(target_loc, AsmConstraint.c_to)}
+            asmcfg.add_block(block)
+            continue
         new_constraints = []
         seen_locs = set()
         for constraint in block.bto:
