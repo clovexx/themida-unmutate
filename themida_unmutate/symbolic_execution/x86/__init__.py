@@ -961,20 +961,23 @@ def handle_sub_rsp(miasm_ctx: MiasmContext, assign_blk: dict[m2_expr.Expr, m2_ex
     if sub_rsp_blk is not None:
         # Extract allocated size
         allocated_window = (0, expr_int_to_int(sub_rsp_blk[1].args[1]))
-        # Check if all allocated slots have been written to or not. This
-        # assumes no PUSH-like x86 instruction allocates more slots than needed to
-        # write the data it pushes to the stack
-        #
-        # FIXME: we're not checking individual stack slots but rather
-        # the outter boundaries from used stack slots. It would be better
-        # to track accesses to each stack slot separately.
+        # A `SUB RSP, X` can only replace the block if the ONLY other effects
+        # are stack-stored values that fill the freshly allocated window (a
+        # PUSH-like instruction).  Any other modified register or arbitrary
+        # memory write means the block does more than adjust the stack, so
+        # dropping it would change semantics.
         used_window = [0, 0]
         for dst in assign_blk.keys():
+            if dst == sub_rsp_blk[0]:
+                continue
             if dst.is_mem() and is_sub_rsp_expr(dst.ptr):
                 dst_offset_in_stack = expr_int_to_int(dst.ptr.args[1])
                 dst_size_in_bytes = dst.size // 8
                 used_window[0] = max(used_window[0], dst_offset_in_stack + dst_size_in_bytes)
                 used_window[1] = min(used_window[1], dst_offset_in_stack)
+            else:
+                # Extra register/memory effect: not a pure stack allocation.
+                return None
         if tuple(used_window) == allocated_window:
             # All allocated slots are used, must be a PUSH-like instruction
             return None

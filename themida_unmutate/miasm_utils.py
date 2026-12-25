@@ -103,6 +103,7 @@ def asm_resolve_final_in_place(loc_db: LocationDB,
     # if its block shrank.
     fallthroughs = _strip_cnext_constraints(loc_db, asmcfg)
     guess_blocks_size(loc_db, asmcfg, dst_interval)
+    _fix_rip_relative_for_reassembly(loc_db, asmcfg)
     freeze_original_instructions(asmcfg)
     # A CALL exposes its own address through the return address it pushes on
     # the stack.  If a simplified block shrinks, the trailing CALL would move
@@ -238,6 +239,54 @@ def merge_cnext_constraints(asmcfg: AsmCFG) -> None:
             block.addto(c_to)
     # Update edges
     asmcfg.rebuild_edges()
+
+
+def _fix_rip_relative_for_reassembly(loc_db: LocationDB, asmcfg: AsmCFG) -> None:
+    """Make RIP/EIP-relative operands relocatable before reassembly.
+
+    Miasm's disassembler stores a RIP-relative memory operand as
+    ``[RIP + disp]`` where ``disp`` is the displacement as decoded at the
+    original address.  If in-place rewriting shrinks a block, following
+    instructions move earlier and keeping the same ``disp`` changes the
+    effective address (and corrupts every load/store, `LEA`, etc.).  Replace
+    the raw ``RIP`` with ``RIP + original_next_addr - '_'``; during assembly
+    the special ``_`` location resolves to the *new* next-instruction address,
+    so the displacement is recomputed automatically.  Instructions that
+    already went through this transformation are left untouched.
+    """
+    dash_loc_key = loc_db.get_or_create_name_location("_")
+    for block in asmcfg.blocks:
+        for instr in block.lines:
+            if isinstance(instr, m2_asmblock.AsmRaw):
+                continue
+            args = getattr(instr, "args", None)
+            if not args:
+                continue
+            if getattr(instr, "offset", None) is None or getattr(instr, "l", None) is None:
+                continue
+            # Skip instructions already made relocatable (they reference '_').
+            already_relocatable = False
+            for arg in args:
+                try:
+                    locs = list(m2_expr.get_expr_locs(arg))
+                except Exception:
+                    locs = []
+                if any(loc.loc_key == dash_loc_key for loc in locs):
+                    already_relocatable = True
+                    break
+            if already_relocatable:
+                continue
+            fixed_any = False
+            next_addr = instr.offset + instr.l
+            for i, arg in enumerate(args):
+                for ip_name, ptr_size in (("RIP", 64), ("EIP", 32)):
+                    rip = m2_expr.ExprId(ip_name, ptr_size)
+                    if rip in arg:
+                        fix_dict = {rip: (rip + m2_expr.ExprInt(next_addr, ptr_size)
+                                          - m2_expr.ExprLoc(dash_loc_key, ptr_size))}
+                        args[i] = arg.replace_expr(fix_dict)
+                        fixed_any = True
+                        break
 
 
 # Very dirty utility to prevent Miasm from reassembling instructions that

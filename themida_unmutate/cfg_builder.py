@@ -165,13 +165,11 @@ def _known_bits(expr) -> tuple[int, int]:
                         elif k2 and v2 == 1:
                             res_k |= 1 << bit
                             res_v |= 1 << bit
-                    else:  # xor
-                        if k1 and v1 == 0:
-                            res_k |= 1 << bit
-                            res_v |= v2 << bit
-                        elif k2 and v2 == 0:
-                            res_k |= 1 << bit
-                            res_v |= v1 << bit
+                    # xor: x ^ 0 == x, but the bit is only known if the
+                    # other operand's bit is also known (already handled by
+                    # the `k1 and k2` case above).  Treating bits xored with
+                    # a known zero as known (with value from the *known*
+                    # value bits of x) is unsound: x may have unknown bits.
                 av, ak = res_v, res_k
             return av, ak
 
@@ -226,9 +224,17 @@ def _known_bits(expr) -> tuple[int, int]:
                     ((value << shift) | (value >> (size - shift))) & full,
                     ((known << shift) | (known >> (size - shift))) & full,
                 )
-            if shift >= size:
-                return (0, full) if op in (">>", "a>>", "<<") else (0, 0)
             value, known = _known_bits(arg)
+            if shift >= size:
+                if op == "a>>":
+                    # Arithmetic shift right by >= width fills the result
+                    # with the sign bit (0 or all ones), not necessarily 0.
+                    sign = (value >> (size - 1)) & 1
+                    sign_known = (known >> (size - 1)) & 1
+                    if sign_known:
+                        return ((full if sign else 0), full)
+                    return 0, 0
+                return (0, full) if op in (">>", "<<") else (0, 0)
             if op == "<<":
                 return (value << shift) & full, (known << shift) & full
             if op == ">>":
@@ -920,6 +926,51 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
                 dirty.add(nxt)
                 todo.append(nxt)
 
+    # Normalize overlapping basic blocks.  A block discovered earlier may
+    # span instructions that are also targeted by a branch from another path
+    # (common in normal compiler code with local labels inside a straight-line
+    # sequence).  Such blocks overlap in memory and cannot be rewritten
+    # in place; split the containing block at the inner instruction boundary
+    # and let it fall through (c_next) to the existing block at that address.
+    fallthrough_heads = set()
+    ordered_for_split = sorted(blocks_by_addr)
+    for addr in ordered_for_split:
+        block = blocks_by_addr.get(addr)
+        if block is None or not block.lines:
+            continue
+        boundaries = []
+        pos = addr
+        for line in block.lines:
+            boundaries.append(pos)
+            pos += getattr(line, "l", 0) or 0
+        end = pos
+        inner = [a for a in ordered_for_split if addr < a < end]
+        if not inner:
+            continue
+        inner_addr = inner[0]
+        if inner_addr not in boundaries:
+            logger.warning(
+                "Block 0x%x overlaps block 0x%x at a non-instruction boundary",
+                addr, inner_addr,
+            )
+            continue
+        split_index = boundaries.index(inner_addr)
+        if split_index == 0:
+            continue
+        tail_lines = block.lines[split_index:]
+        existing = blocks_by_addr.get(inner_addr)
+        if existing is not None and len(existing.lines) > 0:
+            if [str(line) for line in tail_lines] != [str(line) for line in existing.lines]:
+                logger.debug(
+                    "Split block 0x%x tail differs from existing block 0x%x",
+                    addr, inner_addr,
+                )
+        block.lines = block.lines[:split_index]
+        edges[addr] = [inner_addr]
+        block_nexts[addr] = [inner_addr]
+        block_status[addr] = "other"
+        fallthrough_heads.add(addr)
+
     # Compute statistics over unique blocks from their final branch status.
     for addr in ordered:
         st = block_status.get(addr, "other")
@@ -964,22 +1015,24 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             block.bto = {AsmConstraint(target_loc, AsmConstraint.c_to)}
             asmcfg.add_block(block)
             continue
+        constraint_type = (AsmConstraint.c_next
+                           if addr in fallthrough_heads else AsmConstraint.c_to)
         new_constraints = []
         seen_locs = set()
         for constraint in block.bto:
             offset = loc_db.get_location_offset(constraint.loc_key)
             if offset in chosen_offsets and constraint.loc_key not in seen_locs:
-                new_constraints.append(constraint)
+                new_constraints.append(AsmConstraint(constraint.loc_key, constraint_type))
                 seen_locs.add(constraint.loc_key)
         # If a successor is not represented in the original constraints
-        # (unlikely), synthesize a c_to edge for it.
+        # (unlikely), synthesize an edge for it.
         for offset in chosen_offsets:
             if offset is None:
                 continue
             loc_key = loc_db.get_or_create_offset_location(offset)
             if loc_key in seen_locs:
                 continue
-            new_constraints.append(AsmConstraint(loc_key, AsmConstraint.c_to))
+            new_constraints.append(AsmConstraint(loc_key, constraint_type))
             seen_locs.add(loc_key)
         block.bto = set(new_constraints)
         asmcfg.add_block(block)
