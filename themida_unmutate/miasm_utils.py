@@ -95,7 +95,13 @@ def asm_resolve_final_in_place(loc_db: LocationDB,
     asmcfg.drop_duplicate_next_edges()
     asmcfg.sanity_check()
 
-    merge_cnext_constraints(asmcfg)
+    # In-place rewriting pins every block to its original address, so
+    # `c_next` chains cannot be relocated as a unit: miasm rejects a chain
+    # with multiple pinned blocks.  Drop fallthrough constraints and, after
+    # assembly, pad any gap up to the fallthrough block with NOPs so that
+    # conditionally-falling-through code still reaches the right block even
+    # if its block shrank.
+    fallthroughs = _strip_cnext_constraints(loc_db, asmcfg)
     guess_blocks_size(loc_db, asmcfg, dst_interval)
     freeze_original_instructions(asmcfg)
     blockChains = m2_asmblock.group_constrained_blocks(asmcfg)
@@ -118,7 +124,43 @@ def asm_resolve_final_in_place(loc_db: LocationDB,
             output_interval = output_interval.union(instruction_interval)
             instr.offset = offset
             offset += instr.l
+
+        fallthrough_offset = fallthroughs.get(block.loc_key)
+        if fallthrough_offset is not None:
+            if offset > fallthrough_offset:
+                raise RuntimeError(
+                    "simplified block %s at 0x%x overflows fallthrough target 0x%x"
+                    % (block.loc_key, asmcfg.loc_db.get_location_offset(block.loc_key),
+                       fallthrough_offset))
+            if offset < fallthrough_offset:
+                gap = fallthrough_offset - offset
+                patches[offset] = b"\x90" * gap
+                padding_interval = interval([(offset, fallthrough_offset - 1)])
+                if not (padding_interval & output_interval).empty:
+                    raise RuntimeError("overlapping fallthrough padding at 0x%x" % int(offset))
+                output_interval = output_interval.union(padding_interval)
     return patches
+
+
+def _strip_cnext_constraints(loc_db: LocationDB, asmcfg: AsmCFG) -> dict:
+    """Remove `c_next` constraints from an in-place CFG.
+
+    Returns a mapping block loc_key -> pinned fallthrough address for blocks
+    that need NOP padding after their assembled code.
+    """
+    fallthroughs = {}
+    for block in asmcfg.blocks:
+        kept = set()
+        for constraint in block.bto:
+            if constraint.c_t == m2_asmblock.AsmConstraint.c_next:
+                target_offset = loc_db.get_location_offset(constraint.loc_key)
+                if target_offset is not None:
+                    fallthroughs[block.loc_key] = target_offset
+                continue
+            kept.add(constraint)
+        block.bto = kept
+    asmcfg.rebuild_edges()
+    return fallthroughs
 
 
 # This is a custom version of miasm's `guess_blocks_size` which simply reuse
@@ -173,12 +215,37 @@ def merge_cnext_constraints(asmcfg: AsmCFG) -> None:
 # reassemble an instruction and generates a longer machine instruction than the
 # original one. This can lead to issues where the code we generate is too big
 # to fit into the original basic blocks and thus in-place rewriting fails.
+def _can_freeze_original_instruction(instr) -> bool:
+    """Return whether original machine bytes can be kept verbatim.
+
+    Instructions that encode their own position (branches and calls with
+    symbolic targets, or RIP-relative memory operands) must be re-assembled
+    when a simplified block shrinks and the instruction moves.  Freezing them
+    as `AsmRaw` would keep stale relative displacements (e.g. a CALL moved
+    from the end of the original block to an earlier offset would jump to a
+    wrong target).
+    """
+    text = str(instr)
+    if text.startswith("J") or text.startswith("CALL"):
+        return False
+    if "RIP" in text or "EIP" in text:
+        return False
+    try:
+        for arg in instr.args:
+            if list(m2_expr.get_expr_locs(arg)):
+                return False
+    except Exception:
+        return False
+    return True
+
+
 def freeze_original_instructions(asmcfg: AsmCFG) -> None:
     for bb in asmcfg.blocks:
         for i, instr in enumerate(bb.lines):
             # Check if the instruction as so machine code already associated
-            # to it. Also avoid freezing JMP/JCC instructions.
-            if instr.l > 0 and not str(instr).startswith("J"):
+            # to it. Also avoid freezing JMP/JCC/CALL and position-dependent
+            # instructions.
+            if instr.l > 0 and _can_freeze_original_instruction(instr):
                 # Generate an `AsmRaw` instruction that Miasm will keep as is
                 bb.lines[i] = m2_asmblock.AsmRaw(instr.b)
                 bb.lines[i].l = instr.l
