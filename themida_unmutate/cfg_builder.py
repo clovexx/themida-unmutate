@@ -320,6 +320,127 @@ def _get_offset(loc_db, expr) -> int | None:
     return None
 
 
+def _eval_ir_mini_cfg(engine_cls, lifter, loc_db, block, state,
+                      image_getbytes, image_range, stop_before_call=False):
+    """Symbolically execute the whole IR of a single asm block.
+
+    Miasm's lifter may split one asm block into several IR blocks when it
+    encounters instructions such as ``CMOVcc`` (the condition is lowered as an
+    internal branch).  ``eval_updt_irblock()`` on the entry IR block alone
+    would then stop at the CMOV and lose all following instructions of the
+    asm block.  Walk the internal IR CFG instead, merging states at internal
+    joins, and return ``(dst, final_state)`` at the real asm block exit(s).
+
+    When ``stop_before_call`` is set, the final IR block ending with a CALL
+    is executed without the call's own IR assignments (pre-call state used by
+    the ``return``/``stop`` call modes).
+    """
+    asmcfg_single = AsmCFG(loc_db)
+    asmcfg_single.add_block(block)
+    ircfg = lifter.new_ircfg_from_asmcfg(asmcfg_single)
+    entry = block.loc_key
+    if entry not in ircfg.blocks:
+        return None, state
+
+    offset_to_ir = {}
+    for lk in ircfg.blocks:
+        off = loc_db.get_location_offset(lk)
+        if off is not None:
+            offset_to_ir.setdefault(off, lk)
+
+    def _internal_loc(expr):
+        if isinstance(expr, m2_expr.ExprLoc):
+            return expr.loc_key if expr.loc_key in ircfg.blocks else None
+        off = _get_offset(loc_db, expr)
+        if off is not None:
+            return offset_to_ir.get(off)
+        return None
+
+    def _normalize_dst(value):
+        if isinstance(value, m2_expr.ExprCond):
+            return value
+        off = _get_offset(loc_db, value)
+        if off is not None:
+            return m2_expr.ExprInt(off, 64)
+        return value
+
+    pending = {entry: state}
+    todo = deque([entry])
+    exits = []
+    steps = 0
+    while todo and steps < 256:
+        steps += 1
+        lk = todo.popleft()
+        cur_state = pending.get(lk)
+        if cur_state is None:
+            continue
+        irb = ircfg.blocks[lk]
+        sb = engine_cls(lifter, image_getbytes=image_getbytes, image_range=image_range)
+        sb.set_state(cur_state)
+        try:
+            assignblks = irb.assignblks
+            if stop_before_call and assignblks:
+                last_instr = getattr(assignblks[-1], "instr", None)
+                if (last_instr is not None and
+                        _instruction_mnemonic(last_instr) == "CALL"):
+                    for ab in assignblks[:-1]:
+                        sb.eval_updt_assignblk(ab)
+                    exits.append((None, sb.get_state()))
+                    continue
+            dst = sb.eval_updt_irblock(irb)
+            nst = sb.get_state()
+        except Exception:
+            return None, state
+
+        if isinstance(dst, m2_expr.ExprCond):
+            cond = dst.cond
+            if cond.is_int():
+                cond_val = int(cond) != 0
+            else:
+                cond_val = _condition_value(cond)
+            has_internal = (_internal_loc(dst.src1) is not None or
+                            _internal_loc(dst.src2) is not None)
+            if has_internal:
+                branches = ([dst.src1, dst.src2] if cond_val is None
+                            else [dst.src1 if cond_val else dst.src2])
+                for branch in branches:
+                    internal = _internal_loc(branch)
+                    if internal is not None:
+                        if internal in pending:
+                            merged = pending[internal].merge(nst)
+                            if merged != pending[internal]:
+                                pending[internal] = merged
+                                todo.append(internal)
+                        else:
+                            pending[internal] = nst
+                            todo.append(internal)
+                    else:
+                        exits.append((_normalize_dst(branch), nst))
+            else:
+                if cond_val is not None:
+                    chosen = dst.src1 if cond_val else dst.src2
+                    exits.append((_normalize_dst(chosen), nst))
+                else:
+                    exits.append((dst, nst))
+        else:
+            internal = _internal_loc(dst)
+            if internal is not None:
+                if internal in pending:
+                    merged = pending[internal].merge(nst)
+                    if merged != pending[internal]:
+                        pending[internal] = merged
+                        todo.append(internal)
+                else:
+                    pending[internal] = nst
+                    todo.append(internal)
+            else:
+                exits.append((_normalize_dst(dst), nst))
+
+    if len(exits) != 1:
+        return None, state
+    return exits[0]
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or raw == "":
@@ -683,26 +804,16 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
 
         dst = None
         try:
-            asmcfg_single = AsmCFG(loc_db)
-            asmcfg_single.add_block(block)
-            ircfg = lifter.new_ircfg_from_asmcfg(asmcfg_single)
-            sb = engine_cls(lifter, image_getbytes=image_getbytes, image_range=image_range)
-            sb.set_state(state)
-            irblock = ircfg.blocks[block.loc_key]
-            assignblks = irblock.assignblks
-
             if is_call and call_mode in ("return", "stop"):
-                # The call instruction in miasm's lifter pushes a return
-                # address and updates RSP/RIP.  When we continue at the
-                # caller's return address (i.e. after the callee returned),
-                # those side effects are no longer present.  Apply only the
-                # instructions preceding the call.
-                for assignblk in assignblks[:-1]:
-                    sb.eval_updt_assignblk(assignblk)
-                dst = None
+                dst, new_state = _eval_ir_mini_cfg(
+                    engine_cls, lifter, loc_db, block, state,
+                    image_getbytes, image_range, stop_before_call=True)
             else:
-                dst = sb.eval_updt_irblock(irblock)
-            new_state = sb.get_state()
+                dst, new_state = _eval_ir_mini_cfg(
+                    engine_cls, lifter, loc_db, block, state,
+                    image_getbytes, image_range)
+            if new_state is state:
+                logger.debug("Cannot lift block 0x%x", addr)
         except Exception as exc:
             logger.debug("Cannot lift block 0x%x: %s", addr, exc)
             new_state = state
@@ -726,12 +837,11 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
                     # Indirect/external call: assume it returns normally with
                     # the pre-call state.
                     try:
-                        sb2 = engine_cls(lifter, image_getbytes=image_getbytes,
-                                         image_range=image_range)
-                        sb2.set_state(state)
-                        for assignblk in assignblks[:-1]:
-                            sb2.eval_updt_assignblk(assignblk)
-                        new_state = sb2.get_state()
+                        _, pre_state = _eval_ir_mini_cfg(
+                            engine_cls, lifter, loc_db, block, state,
+                            image_getbytes, image_range, stop_before_call=True)
+                        if pre_state is not state:
+                            new_state = pre_state
                     except Exception:
                         pass
             # else: default "return" and "fallthrough" keep the fallthrough
