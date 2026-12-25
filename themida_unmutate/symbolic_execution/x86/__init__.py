@@ -67,6 +67,7 @@ def disassemble_and_simplify_functions(
             return (mnemonic.startswith("J") or mnemonic.startswith("LOOP") or
                     mnemonic in ("JCXZ", "JECXZ", "JRCXZ"))
 
+        flag_summaries = {}
         ir_blocks = {}
         for asm_block_for_ir in asm_cfg.blocks:
             last_line = asm_block_for_ir.lines[-1] if asm_block_for_ir.lines else None
@@ -75,6 +76,7 @@ def disassemble_and_simplify_functions(
                 # produced inside the block; the simplifier strips flags, so
                 # keep such blocks untouched (resolved branches are already
                 # replaced with unconditional JMP in the CFG builder).
+                flag_summaries[asm_block_for_ir.loc_key] = None
                 logger.debug("Block %s ends with conditional branch; keeping as is",
                              asm_block_for_ir.loc_key)
                 continue
@@ -83,6 +85,7 @@ def disassemble_and_simplify_functions(
             try:
                 single_ircfg = miasm_ctx.lifter.new_ircfg_from_asmcfg(single_asmcfg)
             except Exception as exc:
+                flag_summaries[asm_block_for_ir.loc_key] = None
                 logger.warning("Cannot lift block %s (%s); keeping it as is",
                                asm_block_for_ir.loc_key, exc)
                 continue
@@ -93,10 +96,15 @@ def disassemble_and_simplify_functions(
                 # single-instruction simplifier below only looks at the entry
                 # IR block and would lose the rest of the asm block, so keep
                 # such blocks untouched.
+                flag_summaries[asm_block_for_ir.loc_key] = None
                 logger.debug("Block %s has a split IR (%d blocks); keeping as is",
                              asm_block_for_ir.loc_key, len(single_ircfg.blocks))
                 continue
+            single_ir_block = next(iter(single_ircfg.blocks.values()))
+            flag_summaries[asm_block_for_ir.loc_key] = \
+                _ir_block_flag_sequence(single_ir_block)
             ir_blocks.update(single_ircfg.blocks)
+        live_out_flags = _compute_live_out_flags(asm_cfg, flag_summaries)
 
         # Process IR basic blocks
         for loc_key, ir_block in ir_blocks.items():
@@ -131,6 +139,20 @@ def disassemble_and_simplify_functions(
                     # Forget dead stack slots
                     reference_sb.del_mem_above_stack(miasm_ctx.lifter.sp)
 
+                live_flags = live_out_flags.get(loc_key, frozenset())
+                reference_flag_state = (_capture_flag_state(reference_sb)
+                                        if live_flags else {})
+
+                def accept_simplified(candidate_instr) -> bool:
+                    if live_flags and not _instruction_preserves_live_flags(
+                            miasm_ctx, candidate_instr,
+                            reference_flag_state, live_flags):
+                        return False
+                    relocatable = fix_rip_relative_instruction(
+                        miasm_ctx, asm_cfg, candidate_instr)
+                    asm_block.lines = [relocatable, asm_block.lines[-1]]
+                    return True
+
                 # Strip FLAGS register (as these are trashed by the mutation)
                 strip_sym_flags(reference_sb)
 
@@ -146,13 +168,14 @@ def disassemble_and_simplify_functions(
 
                     # Check if instruction replicates the symbolic state
                     if reference_sb.get_state() == sb.get_state():
+                        accepted = True
                         for a in assignblk_subset:
                             logger.debug(a.instr)
-                            # Update block asm block
-                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, a.instr)
-                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                        block_simplified = True
-                        break
+                            if not accept_simplified(a.instr):
+                                accepted = False
+                        if accepted:
+                            block_simplified = True
+                            break
                 if block_simplified:
                     continue
 
@@ -178,30 +201,20 @@ def disassemble_and_simplify_functions(
                                 match type(dst):
                                     case m2_expr.ExprId | m2_expr.ExprMem | m2_expr.ExprSlice:
                                         original_instr = handle_mov(miasm_ctx, dst, value)
-                                        if original_instr is not None:
-                                            # Update block asm block
-                                            relocatable_instr = fix_rip_relative_instruction(
-                                                miasm_ctx, asm_cfg, original_instr)
-                                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                                        if original_instr is not None and accept_simplified(original_instr):
                                             continue
 
                             case m2_expr.ExprOp:
                                 # N-ary operation on native-size registers
                                 # -> ADD/SUB/INC/DEC/AND/OR/XOR/NEG/NOT/ROL/ROR/SAR/SHL/SHR
                                 original_instr = handle_nary_op(miasm_ctx, dst, value)
-                                if original_instr is not None:
-                                    # Update block asm block
-                                    relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                                    asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                                if original_instr is not None and accept_simplified(original_instr):
                                     continue
 
                             case m2_expr.ExprCompose:
                                 # MOV, XCHG on single register or n-ary operation on lower-sized registers
                                 original_instr = handle_compose(miasm_ctx, dst, value)
-                                if original_instr is not None:
-                                    # Update block asm block
-                                    relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                                    asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                                if original_instr is not None and accept_simplified(original_instr):
                                     continue
 
                     # 2 assignment blocks
@@ -213,46 +226,32 @@ def disassemble_and_simplify_functions(
 
                         # PUSH
                         original_instr = handle_push(miasm_ctx, assignblk1, assignblk2)
-                        if original_instr is not None:
-                            # Update block asm block
-                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                        if original_instr is not None and accept_simplified(original_instr):
                             continue
                         # POP
                         original_instr = handle_pop(miasm_ctx, assignblk1, assignblk2)
-                        if original_instr is not None:
-                            # Update block asm block
-                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                        if original_instr is not None and accept_simplified(original_instr):
                             continue
                         # XCHG
                         original_instr = handle_xchg(miasm_ctx, assignblk1, assignblk2)
-                        if original_instr is not None:
-                            # Update block asm block
-                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                        if original_instr is not None and accept_simplified(original_instr):
                             continue
 
                         # `SUB RSP, X`
                         original_instr = handle_sub_rsp(miasm_ctx, modified_variables)
-                        if original_instr is not None:
-                            # Update block asm block
-                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                        if original_instr is not None and accept_simplified(original_instr):
                             continue
 
                     # More than 2 assignment blocks
                     # -> `SUB RSP, X`
                     case _:
                         original_instr = handle_sub_rsp(miasm_ctx, modified_variables)
-                        if original_instr is not None:
-                            # Update block asm block
-                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                        if original_instr is not None and accept_simplified(original_instr):
                             continue
 
                 logger.debug(modified_variables)
-                folded_lines = try_fold_constant_runs(miasm_ctx, asm_block, ir_block)
+                folded_lines = try_fold_constant_runs(
+                    miasm_ctx, asm_block, ir_block, live_flags=live_flags)
                 if folded_lines is not None:
                     asm_block.lines = folded_lines
                     continue
@@ -313,8 +312,129 @@ def _changed_state_keys(before: dict, after: dict) -> list:
             if before.get(key) != after.get(key)]
 
 
+_FLAG_VAR_NAMES = frozenset(_FLAG_STATE_NAMES - {"RIP", "EIP", "IRDst"})
+
+
+def _collect_flag_names(expr, out: set) -> None:
+    if isinstance(expr, m2_expr.ExprId):
+        if expr.name in _FLAG_VAR_NAMES:
+            out.add(expr.name)
+        return
+    for arg in getattr(expr, "args", ()):
+        _collect_flag_names(arg, out)
+
+
+def _ir_block_flag_sequence(ir_block) -> list:
+    """Return [(reads, writes), ...] flag summaries in instruction order."""
+    groups = {}
+    order = []
+    for assignblk in getattr(ir_block, "assignblks", []):
+        instr = getattr(assignblk, "instr", None)
+        key = id(instr)
+        if key not in groups:
+            groups[key] = []
+            order.append(instr)
+        groups[key].append(assignblk)
+    sequence = []
+    for instr in order:
+        reads, writes = set(), set()
+        for assignblk in groups[id(instr)]:
+            for dst, src in assignblk.items():
+                if dst == src:
+                    continue
+                _collect_flag_names(dst, writes)
+                _collect_flag_names(src, reads)
+        sequence.append((frozenset(reads), frozenset(writes)))
+    return sequence
+
+
+def _compute_live_out_flags(asm_cfg, flag_summaries: dict) -> dict:
+    """Backward liveness of CPU flags over the AsmCFG.
+
+    Blocks whose summary is None (split IR, unlifted, unresolved branch)
+    are kept as-is by the simplifier; conservatively assume they read all
+    flags at entry, so predecessors never drop flags they produce.
+    """
+    blocks = list(asm_cfg.blocks)
+    block_keys = {b.loc_key for b in blocks}
+    successors = {}
+    predecessors = {k: [] for k in block_keys}
+    for block in blocks:
+        succ = [s for s in asm_cfg.successors(block.loc_key)
+                if s in block_keys]
+        successors[block.loc_key] = succ
+        for s in succ:
+            predecessors[s].append(block.loc_key)
+
+    live_in = {k: frozenset() for k in block_keys}
+    live_out = {k: frozenset() for k in block_keys}
+    work = list(block_keys)
+    queued = set(work)
+    while work:
+        key = work.pop()
+        queued.discard(key)
+        new_out = frozenset().union(
+            *(live_in[s] for s in successors[key])) if successors[key] \
+            else frozenset()
+        summary = flag_summaries.get(key)
+        if summary is None:
+            new_in = frozenset(_FLAG_VAR_NAMES)
+        else:
+            live = set(new_out)
+            for reads, writes in reversed(summary):
+                live -= writes
+                live |= reads
+            new_in = frozenset(live)
+        live_out[key] = new_out
+        if new_in != live_in[key]:
+            live_in[key] = new_in
+            for pred in predecessors[key]:
+                if pred not in queued:
+                    work.append(pred)
+                    queued.add(pred)
+    return live_out
+
+
+def _capture_flag_state(sb: SymbolicExecutionEngine) -> dict:
+    state = {}
+    for key, value in sb.get_state().symbols.items():
+        if isinstance(key, m2_expr.ExprId) and key.name in _FLAG_VAR_NAMES:
+            state[key.name] = value
+    return state
+
+
+def _instruction_preserves_live_flags(miasm_ctx: MiasmContext,
+                                      instr: instruction,
+                                      reference_flags: dict,
+                                      live_flags) -> bool:
+    if not live_flags:
+        return True
+    try:
+        loc_key = miasm_ctx.loc_db.add_location()
+        candidate_block = AsmBlock(miasm_ctx.loc_db, loc_key)
+        candidate_block.lines = [instr]
+        candidate_cfg = AsmCFG(miasm_ctx.loc_db)
+        candidate_cfg.add_block(candidate_block)
+        candidate_ir = miasm_ctx.lifter.new_ircfg_from_asmcfg(candidate_cfg)
+        if len(candidate_ir.blocks) != 1:
+            return False
+        candidate_ir_block = next(iter(candidate_ir.blocks.values()))
+        sb = SymbolicExecutionEngine(miasm_ctx.lifter)
+        for assignblk in candidate_ir_block.assignblks:
+            sb.eval_updt_assignblk(assignblk)
+        candidate_flags = _capture_flag_state(sb)
+    except Exception:
+        return False
+    for name in live_flags:
+        default = m2_expr.ExprId(name, 1)
+        if candidate_flags.get(name, default) != \
+                reference_flags.get(name, default):
+            return False
+    return True
+
+
 def try_fold_constant_runs(miasm_ctx: MiasmContext, asm_block: AsmBlock,
-                           ir_block) -> Optional[list]:
+                           ir_block, live_flags=frozenset()) -> Optional[list]:
     """Replace runs of instructions that compute a constant in one GP
     register with a single `MOV reg, const`.
 
@@ -336,6 +456,16 @@ def try_fold_constant_runs(miasm_ctx: MiasmContext, asm_block: AsmBlock,
         if instr is None:
             continue
         groups.setdefault(id(instr), []).append(assignblk)
+
+    line_flag_writes = {}
+    for line in lines:
+        writes = set()
+        for assignblk in groups.get(id(line), ()):
+            for dst, src in assignblk.items():
+                if dst == src:
+                    continue
+                _collect_flag_names(dst, writes)
+        line_flag_writes[id(line)] = frozenset(writes)
 
     prefix = lines[:-1]
     for line in prefix:
@@ -401,6 +531,20 @@ def try_fold_constant_runs(miasm_ctx: MiasmContext, asm_block: AsmBlock,
                     continue
                 best_end = j
                 best_value = int(value)
+
+        if best_end is not None and live_flags:
+            changed = _changed_state_keys(states[i], states[best_end + 1])
+            changed_flag_names = {
+                key.name for key in changed
+                if isinstance(key, m2_expr.ExprId) and
+                key.name in _FLAG_VAR_NAMES}
+            if changed_flag_names:
+                covered = set()
+                for line in lines[best_end + 1:]:
+                    covered |= line_flag_writes.get(id(line), frozenset())
+                if not set(live_flags) <= covered:
+                    best_end = None
+                    best_value = None
 
         if best_end is not None:
             orig_len = sum((line.l or 0) for line in prefix[i:best_end + 1])
