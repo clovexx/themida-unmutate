@@ -335,15 +335,20 @@ class _ImageSymbolicEngine(SymbolicExecutionEngine):
     ``.HB8``/``.rdata``) resolves many opaque predicates.
     """
 
-    def __init__(self, lifter, image_getbytes=None):
+    def __init__(self, lifter, image_getbytes=None, image_range=None):
         super().__init__(lifter)
         self._image_getbytes = image_getbytes
+        self._image_range = image_range
         self._image_cache = {}
 
     def _image_chunk(self, addr: int, size: int):
         fn = self._image_getbytes
         if fn is None:
             return None
+        if self._image_range is not None:
+            lo, hi = self._image_range
+            if addr < lo or addr + size > hi:
+                return None
         key = (addr, size)
         if key in self._image_cache:
             return self._image_cache[key]
@@ -492,6 +497,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     lifter = miasm_ctx.lifter
 
     image_getbytes = None
+    image_range = None
     image_mem_opt = overrides.get("image_mem", os.environ.get("THEMIDA_CFG_IMAGE_MEM", "1"))
     if str(image_mem_opt).lower() not in ("0", "false", "no", "off"):
         container = getattr(miasm_ctx, "container", None)
@@ -500,6 +506,12 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
         if getbytes is not None:
             def image_getbytes(addr, size, _getbytes=getbytes):
                 return _getbytes(addr, size)
+            executable = getattr(container, "executable", None)
+            nthdr = getattr(executable, "NThdr", None)
+            img_base = getattr(nthdr, "ImageBase", None)
+            img_size = getattr(nthdr, "sizeofimage", None)
+            if isinstance(img_base, int) and isinstance(img_size, int) and img_size > 0:
+                image_range = (img_base, img_base + img_size)
     engine_cls = _ImageSymbolicEngine
 
     call_mode = overrides.get("call_mode", os.environ.get("THEMIDA_CFG_CALL_MODE", "return"))
@@ -513,7 +525,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     if unknown_policy not in ("both", "fallthrough", "taken"):
         raise ValueError("invalid unknown_policy %r" % unknown_policy)
 
-    init_se = engine_cls(lifter, image_getbytes=image_getbytes)
+    init_se = engine_cls(lifter, image_getbytes=image_getbytes, image_range=image_range)
     for reg_name, value in init_regs.items():
         size = 64 if reg_name.startswith("R") else 32
         init_se.symbols[m2_expr.ExprId(reg_name, size)] = m2_expr.ExprInt(
@@ -628,7 +640,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             asmcfg_single = AsmCFG(loc_db)
             asmcfg_single.add_block(block)
             ircfg = lifter.new_ircfg_from_asmcfg(asmcfg_single)
-            sb = engine_cls(lifter, image_getbytes=image_getbytes)
+            sb = engine_cls(lifter, image_getbytes=image_getbytes, image_range=image_range)
             sb.set_state(state)
             irblock = ircfg.blocks[block.loc_key]
             assignblks = irblock.assignblks
