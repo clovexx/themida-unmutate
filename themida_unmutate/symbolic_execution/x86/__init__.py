@@ -8,6 +8,7 @@ from miasm.core.cpu import instruction
 from miasm.core.interval import interval
 from miasm.ir.symbexec import SymbolicExecutionEngine
 
+from themida_unmutate.cfg_builder import build_asmcfg
 from themida_unmutate.logging import logger
 from themida_unmutate.miasm_utils import MiasmContext, MiasmFunctionInterval, expr_int_to_int
 
@@ -46,17 +47,30 @@ def disassemble_and_simplify_functions(
     for mutated_code_addr in mutated_func_addrs:
         logger.info("Simplifying function at 0x%x..." % mutated_code_addr)
 
-        # Disassemble function
-        asm_cfg = miasm_ctx.mdis.dis_multiblock(mutated_code_addr)
+        # Disassemble function with symbolic branch pruning
+        asm_cfg = build_asmcfg(miasm_ctx, mutated_code_addr)
         # Compute function's interval (this is needed when rewriting the binary
         # in-place)
         original_func_interval: MiasmFunctionInterval = interval(blk.get_range() for blk in asm_cfg.blocks)
 
-        # Lift assembly to IR
-        ir_cfg = miasm_ctx.lifter.new_ircfg_from_asmcfg(asm_cfg)
+        # Lift assembly to IR.  Lift blocks individually so that a block
+        # containing an instruction unsupported by miasm's lifter (often a
+        # decoy block reached by a noise branch) does not abort the whole
+        # function; such a block is kept as is.
+        ir_blocks = {}
+        for asm_block_for_ir in asm_cfg.blocks:
+            single_asmcfg = AsmCFG(miasm_ctx.loc_db)
+            single_asmcfg.add_block(asm_block_for_ir)
+            try:
+                single_ircfg = miasm_ctx.lifter.new_ircfg_from_asmcfg(single_asmcfg)
+            except Exception as exc:
+                logger.warning("Cannot lift block %s (%s); keeping it as is",
+                               asm_block_for_ir.loc_key, exc)
+                continue
+            ir_blocks.update(single_ircfg.blocks)
 
         # Process IR basic blocks
-        for loc_key, ir_block in ir_cfg.blocks.items():
+        for loc_key, ir_block in ir_blocks.items():
             logger.debug("%s:" % str(loc_key))
             asm_block = asm_cfg.loc_key_to_block(loc_key)
             if asm_block is None:
@@ -64,151 +78,158 @@ def disassemble_and_simplify_functions(
                 # skip these
                 continue
 
-            relevant_assignblks = ir_block.assignblks[:-1]
-            relevant_blk_count = len(relevant_assignblks)
-            # No relevant instruction
-            # -> unmutated, branching instruction -> keep as is
-            if relevant_blk_count == 0:
-                logger.debug(ir_block.assignblks[0].instr)
-                continue
-
-            # Only 1 or 2 relevant instructions
-            # -> unmutated, no junk code -> no action needed -> keep first instruction as is
-            if relevant_blk_count <= 2:
-                logger.debug(ir_block.assignblks[0].instr)
-                relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, ir_block.assignblks[0].instr)
-                asm_block.lines[0] = relocatable_instr
-                continue
-
-            reference_sb = SymbolicExecutionEngine(miasm_ctx.lifter)
-            for assign_block in relevant_assignblks:
-                reference_sb.eval_updt_assignblk(assign_block)
-                # Forget dead stack slots
-                reference_sb.del_mem_above_stack(miasm_ctx.lifter.sp)
-
-            # Strip FLAGS register (as these are trashed by the mutation)
-            strip_sym_flags(reference_sb)
-
-            # More than 2 instructions but a single instruction replicates the symbolic state
-            #   -> unmutated, junk code inserted -> keep the one instruction as is
-            block_simplified = False
-            for assignblk_subset in itertools.combinations(relevant_assignblks, 1):
-                sb = SymbolicExecutionEngine(miasm_ctx.lifter)
-
-                for assign_block in assignblk_subset:
-                    sb.eval_updt_assignblk(assign_block)
-                reference_sb.del_mem_above_stack(miasm_ctx.lifter.sp)
-
-                # Check if instruction replicates the symbolic state
-                if reference_sb.get_state() == sb.get_state():
-                    for a in assignblk_subset:
-                        logger.debug(a.instr)
-                        # Update block asm block
-                        relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, a.instr)
-                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                    block_simplified = True
-                    break
-            if block_simplified:
-                continue
-
-            # More than 2 instructions but no single instruction replicates the symbolic state
-            #   -> mutated, junk code inserted -> try to "synthetize" instruction manually
-            modified_variables = dict(reference_sb.modified())
-            match len(modified_variables):
-            # No assignment block: RET, JMP
-                case 0:
-                    # Keep only the last instruction
-                    logger.debug(asm_block.lines[-1])
-                    asm_block.lines = [asm_block.lines[-1]]
+            original_lines = list(asm_block.lines)
+            try:
+                relevant_assignblks = ir_block.assignblks[:-1]
+                relevant_blk_count = len(relevant_assignblks)
+                # No relevant instruction
+                # -> unmutated, branching instruction -> keep as is
+                if relevant_blk_count == 0:
+                    logger.debug(ir_block.assignblks[0].instr)
                     continue
 
-                # 1 assignment block: MOV, XCHG, n-ary operators
-                case 1:
-                    ir_assignment = next(iter(modified_variables.items()))
-                    dst, value = normalize_ir_assigment(miasm_ctx, ir_assignment)
-                    match type(value):
-                        case m2_expr.ExprId | m2_expr.ExprMem | m2_expr.ExprInt | m2_expr.ExprSlice:
-                            # Assignation
-                            # -> MOV
-                            match type(dst):
-                                case m2_expr.ExprId | m2_expr.ExprMem | m2_expr.ExprSlice:
-                                    original_instr = handle_mov(miasm_ctx, dst, value)
-                                    if original_instr is not None:
-                                        # Update block asm block
-                                        relocatable_instr = fix_rip_relative_instruction(
-                                            miasm_ctx, asm_cfg, original_instr)
-                                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                                        continue
+                # Only 1 or 2 relevant instructions
+                # -> unmutated, no junk code -> no action needed -> keep first instruction as is
+                if relevant_blk_count <= 2:
+                    logger.debug(ir_block.assignblks[0].instr)
+                    relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, ir_block.assignblks[0].instr)
+                    asm_block.lines[0] = relocatable_instr
+                    continue
 
-                        case m2_expr.ExprOp:
-                            # N-ary operation on native-size registers
-                            # -> ADD/SUB/INC/DEC/AND/OR/XOR/NEG/NOT/ROL/ROR/SAR/SHL/SHR
-                            original_instr = handle_nary_op(miasm_ctx, dst, value)
-                            if original_instr is not None:
-                                # Update block asm block
-                                relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                                asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                                continue
+                reference_sb = SymbolicExecutionEngine(miasm_ctx.lifter)
+                for assign_block in relevant_assignblks:
+                    reference_sb.eval_updt_assignblk(assign_block)
+                    # Forget dead stack slots
+                    reference_sb.del_mem_above_stack(miasm_ctx.lifter.sp)
 
-                        case m2_expr.ExprCompose:
-                            # MOV, XCHG on single register or n-ary operation on lower-sized registers
-                            original_instr = handle_compose(miasm_ctx, dst, value)
-                            if original_instr is not None:
-                                # Update block asm block
-                                relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                                asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                                continue
+                # Strip FLAGS register (as these are trashed by the mutation)
+                strip_sym_flags(reference_sb)
 
-                # 2 assignment blocks
-                # -> PUSH, POP, XCHG, `SUB RSP, X`
-                case 2:
-                    modified_variables_iter = iter(modified_variables.items())
-                    assignblk1 = next(modified_variables_iter)
-                    assignblk2 = next(modified_variables_iter)
+                # More than 2 instructions but a single instruction replicates the symbolic state
+                #   -> unmutated, junk code inserted -> keep the one instruction as is
+                block_simplified = False
+                for assignblk_subset in itertools.combinations(relevant_assignblks, 1):
+                    sb = SymbolicExecutionEngine(miasm_ctx.lifter)
 
-                    # PUSH
-                    original_instr = handle_push(miasm_ctx, assignblk1, assignblk2)
-                    if original_instr is not None:
-                        # Update block asm block
-                        relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                        continue
-                    # POP
-                    original_instr = handle_pop(miasm_ctx, assignblk1, assignblk2)
-                    if original_instr is not None:
-                        # Update block asm block
-                        relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                        continue
-                    # XCHG
-                    original_instr = handle_xchg(miasm_ctx, assignblk1, assignblk2)
-                    if original_instr is not None:
-                        # Update block asm block
-                        relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                    for assign_block in assignblk_subset:
+                        sb.eval_updt_assignblk(assign_block)
+                    reference_sb.del_mem_above_stack(miasm_ctx.lifter.sp)
+
+                    # Check if instruction replicates the symbolic state
+                    if reference_sb.get_state() == sb.get_state():
+                        for a in assignblk_subset:
+                            logger.debug(a.instr)
+                            # Update block asm block
+                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, a.instr)
+                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                        block_simplified = True
+                        break
+                if block_simplified:
+                    continue
+
+                # More than 2 instructions but no single instruction replicates the symbolic state
+                #   -> mutated, junk code inserted -> try to "synthetize" instruction manually
+                modified_variables = dict(reference_sb.modified())
+                match len(modified_variables):
+                # No assignment block: RET, JMP
+                    case 0:
+                        # Keep only the last instruction
+                        logger.debug(asm_block.lines[-1])
+                        asm_block.lines = [asm_block.lines[-1]]
                         continue
 
-                    # `SUB RSP, X`
-                    original_instr = handle_sub_rsp(miasm_ctx, modified_variables)
-                    if original_instr is not None:
-                        # Update block asm block
-                        relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                        continue
+                    # 1 assignment block: MOV, XCHG, n-ary operators
+                    case 1:
+                        ir_assignment = next(iter(modified_variables.items()))
+                        dst, value = normalize_ir_assigment(miasm_ctx, ir_assignment)
+                        match type(value):
+                            case m2_expr.ExprId | m2_expr.ExprMem | m2_expr.ExprInt | m2_expr.ExprSlice:
+                                # Assignation
+                                # -> MOV
+                                match type(dst):
+                                    case m2_expr.ExprId | m2_expr.ExprMem | m2_expr.ExprSlice:
+                                        original_instr = handle_mov(miasm_ctx, dst, value)
+                                        if original_instr is not None:
+                                            # Update block asm block
+                                            relocatable_instr = fix_rip_relative_instruction(
+                                                miasm_ctx, asm_cfg, original_instr)
+                                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                                            continue
 
-                # More than 2 assignment blocks
-                # -> `SUB RSP, X`
-                case _:
-                    original_instr = handle_sub_rsp(miasm_ctx, modified_variables)
-                    if original_instr is not None:
-                        # Update block asm block
-                        relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
-                        asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
-                        continue
+                            case m2_expr.ExprOp:
+                                # N-ary operation on native-size registers
+                                # -> ADD/SUB/INC/DEC/AND/OR/XOR/NEG/NOT/ROL/ROR/SAR/SHL/SHR
+                                original_instr = handle_nary_op(miasm_ctx, dst, value)
+                                if original_instr is not None:
+                                    # Update block asm block
+                                    relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                                    asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                                    continue
 
-            logger.debug(modified_variables)
-            logger.warning("Unsupported instruction or unmutated block found. "
-                           "Block will be kept as is.")
+                            case m2_expr.ExprCompose:
+                                # MOV, XCHG on single register or n-ary operation on lower-sized registers
+                                original_instr = handle_compose(miasm_ctx, dst, value)
+                                if original_instr is not None:
+                                    # Update block asm block
+                                    relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                                    asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                                    continue
+
+                    # 2 assignment blocks
+                    # -> PUSH, POP, XCHG, `SUB RSP, X`
+                    case 2:
+                        modified_variables_iter = iter(modified_variables.items())
+                        assignblk1 = next(modified_variables_iter)
+                        assignblk2 = next(modified_variables_iter)
+
+                        # PUSH
+                        original_instr = handle_push(miasm_ctx, assignblk1, assignblk2)
+                        if original_instr is not None:
+                            # Update block asm block
+                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                            continue
+                        # POP
+                        original_instr = handle_pop(miasm_ctx, assignblk1, assignblk2)
+                        if original_instr is not None:
+                            # Update block asm block
+                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                            continue
+                        # XCHG
+                        original_instr = handle_xchg(miasm_ctx, assignblk1, assignblk2)
+                        if original_instr is not None:
+                            # Update block asm block
+                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                            continue
+
+                        # `SUB RSP, X`
+                        original_instr = handle_sub_rsp(miasm_ctx, modified_variables)
+                        if original_instr is not None:
+                            # Update block asm block
+                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                            continue
+
+                    # More than 2 assignment blocks
+                    # -> `SUB RSP, X`
+                    case _:
+                        original_instr = handle_sub_rsp(miasm_ctx, modified_variables)
+                        if original_instr is not None:
+                            # Update block asm block
+                            relocatable_instr = fix_rip_relative_instruction(miasm_ctx, asm_cfg, original_instr)
+                            asm_block.lines = [relocatable_instr, asm_block.lines[-1]]
+                            continue
+
+                logger.debug(modified_variables)
+                logger.warning("Unsupported instruction or unmutated block found. "
+                               "Block will be kept as is.")
+
+            except Exception as exc:
+                logger.warning("Cannot simplify block %s (%s); keeping it as is",
+                               asm_block.loc_key, exc)
+                asm_block.lines = original_lines
 
         simplified_func_asmcfgs.append((mutated_code_addr, asm_cfg, original_func_interval))
 
