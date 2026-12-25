@@ -250,10 +250,17 @@ def disassemble_and_simplify_functions(
                             continue
 
                 logger.debug(modified_variables)
+                dead_free_lines = try_eliminate_dead_instructions(
+                    miasm_ctx, asm_block, ir_block, live_flags=live_flags)
+                if dead_free_lines is not None:
+                    asm_block.lines = dead_free_lines
                 folded_lines = try_fold_constant_runs(
                     miasm_ctx, asm_block, ir_block, live_flags=live_flags)
                 if folded_lines is not None:
                     asm_block.lines = folded_lines
+                    continue
+                if dead_free_lines is not None:
+                    logger.debug("Removed dead instructions; block kept partially simplified")
                     continue
                 logger.warning("Unsupported instruction or unmutated block found. "
                                "Block will be kept as is.")
@@ -538,11 +545,12 @@ def try_fold_constant_runs(miasm_ctx: MiasmContext, asm_block: AsmBlock,
                 key.name for key in changed
                 if isinstance(key, m2_expr.ExprId) and
                 key.name in _FLAG_VAR_NAMES}
-            if changed_flag_names:
+            changed_live = changed_flag_names & set(live_flags)
+            if changed_live:
                 covered = set()
                 for line in lines[best_end + 1:]:
                     covered |= line_flag_writes.get(id(line), frozenset())
-                if not set(live_flags) <= covered:
+                if not changed_live <= covered:
                     best_end = None
                     best_value = None
 
@@ -567,6 +575,72 @@ def try_fold_constant_runs(miasm_ctx: MiasmContext, asm_block: AsmBlock,
     if not changed_any:
         return None
     return new_prefix + [lines[-1]]
+
+
+def _normalized_block_state(sb: SymbolicExecutionEngine, live_flags) -> dict:
+    normalized = {}
+    for key, value in sb.get_state().symbols.items():
+        if key == value:
+            continue
+        if isinstance(key, m2_expr.ExprId):
+            if key.name in _FLAG_VAR_NAMES:
+                if key.name not in live_flags:
+                    continue
+            elif key.name in ("RIP", "EIP", "IRDst"):
+                continue
+        normalized[key] = value
+    return normalized
+
+
+def try_eliminate_dead_instructions(miasm_ctx: MiasmContext, asm_block: AsmBlock,
+                                    ir_block, live_flags=frozenset()) -> Optional[list]:
+    """Remove prefix instructions that have no effect on the block's final
+    state (registers, memory and live-out flags), one at a time.
+    """
+    lines = list(asm_block.lines)
+    if len(lines) < 2:
+        return None
+    prefix, terminator = lines[:-1], lines[-1]
+    groups = {}
+    for assignblk in getattr(ir_block, "assignblks", []):
+        instr = getattr(assignblk, "instr", None)
+        if instr is None:
+            continue
+        groups.setdefault(id(instr), []).append(assignblk)
+    for line in prefix:
+        if id(line) not in groups:
+            return None
+
+    def eval_lines(current_lines):
+        sb = SymbolicExecutionEngine(miasm_ctx.lifter)
+        for line in current_lines:
+            for assignblk in groups[id(line)]:
+                sb.eval_updt_assignblk(assignblk)
+        return _normalized_block_state(sb, live_flags)
+
+    try:
+        reference = eval_lines(prefix)
+    except Exception:
+        return None
+
+    current = list(prefix)
+    removed_any = False
+    index = 0
+    while index < len(current):
+        trial = current[:index] + current[index + 1:]
+        try:
+            trial_state = eval_lines(trial)
+        except Exception:
+            trial_state = None
+        if trial_state == reference:
+            current = trial
+            removed_any = True
+        else:
+            index += 1
+
+    if not removed_any:
+        return None
+    return current + [terminator]
 
 
 def strip_sym_flags(symex: SymbolicExecutionEngine) -> None:
