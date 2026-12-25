@@ -3,7 +3,7 @@ from typing import Optional, Union
 
 import miasm.arch.x86.arch as x86_arch
 import miasm.expression.expression as m2_expr
-from miasm.core.asmblock import AsmCFG, disasmEngine
+from miasm.core.asmblock import AsmCFG, AsmBlock, disasmEngine
 from miasm.core.cpu import instruction
 from miasm.core.interval import interval
 from miasm.ir.symbexec import SymbolicExecutionEngine
@@ -252,6 +252,10 @@ def disassemble_and_simplify_functions(
                             continue
 
                 logger.debug(modified_variables)
+                folded_lines = try_fold_constant_runs(miasm_ctx, asm_block, ir_block)
+                if folded_lines is not None:
+                    asm_block.lines = folded_lines
+                    continue
                 logger.warning("Unsupported instruction or unmutated block found. "
                                "Block will be kept as is.")
 
@@ -263,6 +267,162 @@ def disassemble_and_simplify_functions(
         simplified_func_asmcfgs.append((mutated_code_addr, asm_cfg, original_func_interval))
 
     return simplified_func_asmcfgs
+
+
+_ASM_PREFIXES = {"REP", "REPE", "REPZ", "REPNE", "REPNZ", "LOCK",
+                 "XACQUIRE", "XRELEASE"}
+_GP_STATE_NAMES = {
+    "RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
+    "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
+    "EAX", "EBX", "ECX", "EDX", "ESI", "EDI", "EBP", "ESP",
+}
+_FLAG_STATE_NAMES = {
+    "cf", "pf", "af", "zf", "sf", "nf", "tf", "i_f", "if_", "df", "of",
+    "iopl_f", "nt", "rf", "vm", "ac", "vif", "vip", "i_d",
+    "exception_flags", "RIP", "EIP", "IRDst",
+}
+_FLAG_READER_PREFIXES = ("SET", "CMOV", "ADC", "SBB", "RCL", "RCR")
+_FLAG_READER_MNEMONICS = {"PUSHFQ", "PUSHF", "LAHF", "CMC", "INTO"}
+
+
+def _asm_line_mnemonic(line) -> str:
+    for token in str(line).split():
+        mnemonic = token.upper().split(".")[0]
+        if mnemonic in _ASM_PREFIXES:
+            continue
+        return mnemonic
+    return ""
+
+
+def _asm_line_reads_flags(line) -> bool:
+    mnemonic = _asm_line_mnemonic(line)
+    if not mnemonic:
+        return False
+    if mnemonic in ("JMP", "JMPF", "CALL", "RET", "RETN", "RETF",
+                    "RETFQ", "RETFD", "NOP"):
+        return False
+    if mnemonic.startswith("J") or mnemonic.startswith("LOOP"):
+        return True
+    if mnemonic in _FLAG_READER_MNEMONICS:
+        return True
+    return mnemonic.startswith(_FLAG_READER_PREFIXES)
+
+
+def _changed_state_keys(before: dict, after: dict) -> list:
+    return [key for key in set(before) | set(after)
+            if before.get(key) != after.get(key)]
+
+
+def try_fold_constant_runs(miasm_ctx: MiasmContext, asm_block: AsmBlock,
+                           ir_block) -> Optional[list]:
+    """Replace runs of instructions that compute a constant in one GP
+    register with a single `MOV reg, const`.
+
+    The block must not end with a conditional branch (those are already kept
+    untouched) and no instruction after the folded run may read flags, so
+    dropping flag effects of the original sequence is safe.
+    """
+    lines = list(asm_block.lines)
+    if len(lines) < 4:
+        return None
+    if lines and _asm_line_reads_flags(lines[-1]) and \
+            _asm_line_mnemonic(lines[-1]).startswith("J"):
+        return None
+
+    assignblks = list(getattr(ir_block, "assignblks", []))
+    groups = {}
+    for assignblk in assignblks:
+        instr = getattr(assignblk, "instr", None)
+        if instr is None:
+            continue
+        groups.setdefault(id(instr), []).append(assignblk)
+
+    prefix = lines[:-1]
+    for line in prefix:
+        if id(line) not in groups:
+            # Cannot map every prefix instruction to IR assignments; skip.
+            return None
+
+    try:
+        sb = SymbolicExecutionEngine(miasm_ctx.lifter)
+        states = [dict(sb.get_state())]
+        for line in prefix:
+            for assignblk in groups[id(line)]:
+                sb.eval_updt_assignblk(assignblk)
+            states.append(dict(sb.get_state()))
+    except Exception:
+        return None
+
+    new_prefix = []
+    changed_any = False
+    i = 0
+    n = len(prefix)
+    while i < n:
+        target = None
+        best_end = None
+        best_value = None
+        for j in range(i, n):
+            changed = _changed_state_keys(states[j], states[j + 1])
+            new_target = None
+            valid = True
+            for key in changed:
+                if not isinstance(key, m2_expr.ExprId):
+                    valid = False
+                    break
+                if key.name in _FLAG_STATE_NAMES:
+                    continue
+                if key.name in _GP_STATE_NAMES:
+                    if key.name in ("RSP", "ESP"):
+                        valid = False
+                        break
+                    if new_target is None:
+                        new_target = key.name
+                    elif new_target != key.name:
+                        valid = False
+                        break
+                else:
+                    valid = False
+                    break
+            if not valid:
+                break
+            if new_target is None:
+                if target is None:
+                    break
+            else:
+                if target is None:
+                    target = new_target
+                elif target != new_target:
+                    break
+            if target is None:
+                continue
+            value = states[j + 1].get(m2_expr.ExprId(target, 64))
+            if j > i and isinstance(value, m2_expr.ExprInt):
+                if any(_asm_line_reads_flags(line) for line in lines[j + 1:]):
+                    continue
+                best_end = j
+                best_value = int(value)
+
+        if best_end is not None:
+            orig_len = sum((line.l or 0) for line in prefix[i:best_end + 1])
+            new_instr = handle_mov(miasm_ctx, m2_expr.ExprId(target, 64),
+                                   m2_expr.ExprInt(best_value, 64))
+            if new_instr is not None:
+                try:
+                    candidates = miasm_ctx.mdis.arch.asm(new_instr, miasm_ctx.loc_db)
+                    new_len = min(len(c) for c in candidates) if candidates else 0
+                except Exception:
+                    new_len = 0
+                if new_len and (orig_len == 0 or new_len <= orig_len):
+                    new_prefix.append(new_instr)
+                    changed_any = True
+                    i = best_end + 1
+                    continue
+        new_prefix.append(prefix[i])
+        i += 1
+
+    if not changed_any:
+        return None
+    return new_prefix + [lines[-1]]
 
 
 def strip_sym_flags(symex: SymbolicExecutionEngine) -> None:
