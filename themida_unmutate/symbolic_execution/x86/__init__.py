@@ -57,8 +57,27 @@ def disassemble_and_simplify_functions(
         # containing an instruction unsupported by miasm's lifter (often a
         # decoy block reached by a noise branch) does not abort the whole
         # function; such a block is kept as is.
+        def _is_conditional_branch(line) -> bool:
+            tokens = str(line).split() if str(line).strip() else []
+            mnemonic = tokens[0].upper() if tokens else ""
+            if "." in mnemonic:
+                mnemonic = mnemonic.split(".")[0]
+            if mnemonic in ("JMP", "JMPF", "CALL"):
+                return False
+            return (mnemonic.startswith("J") or mnemonic.startswith("LOOP") or
+                    mnemonic in ("JCXZ", "JECXZ", "JRCXZ"))
+
         ir_blocks = {}
         for asm_block_for_ir in asm_cfg.blocks:
+            last_line = asm_block_for_ir.lines[-1] if asm_block_for_ir.lines else None
+            if last_line is not None and _is_conditional_branch(last_line):
+                # Unresolved conditional branches still depend on the flags
+                # produced inside the block; the simplifier strips flags, so
+                # keep such blocks untouched (resolved branches are already
+                # replaced with unconditional JMP in the CFG builder).
+                logger.debug("Block %s ends with conditional branch; keeping as is",
+                             asm_block_for_ir.loc_key)
+                continue
             single_asmcfg = AsmCFG(miasm_ctx.loc_db)
             single_asmcfg.add_block(asm_block_for_ir)
             try:
