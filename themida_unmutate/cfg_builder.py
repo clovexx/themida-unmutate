@@ -496,7 +496,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     """Build a symbolic-pruned ``AsmCFG`` starting at ``start_addr``.
 
     Supported env/overrides:
-      call_mode: "return" (default), "fallthrough", "stop"
+      call_mode: "return" (default), "fallthrough", "stop", "inline"
       unknown_policy: "both" (default), "fallthrough", "taken"
       max_blocks (default 2000), time_limit seconds (default 30)
       init_regs: dict / JSON / "RAX=0x...,..." initial register state
@@ -536,7 +536,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     time_limit = overrides.get("time_limit", _env_float("THEMIDA_CFG_TIME_LIMIT", 30.0))
     init_regs = _parse_init_regs(overrides.get("init_regs", os.environ.get("THEMIDA_CFG_INIT_REGS")))
     init_mem = _parse_init_mem(overrides.get("init_mem", os.environ.get("THEMIDA_CFG_INIT_MEM")))
-    if call_mode not in ("return", "fallthrough", "stop"):
+    if call_mode not in ("return", "fallthrough", "stop", "inline"):
         raise ValueError("invalid call_mode %r" % call_mode)
     if unknown_policy not in ("both", "fallthrough", "taken"):
         raise ValueError("invalid unknown_policy %r" % unknown_policy)
@@ -559,6 +559,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     todo = deque([start_addr])
     attempted_bad = set()
     blocks_by_addr = {}
+    block_nexts = {}
     edges = {}
     parents = {}
     ordered = []
@@ -666,12 +667,14 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
                 continue
 
             blocks_by_addr[addr] = block
+            block_nexts[addr] = nexts
             ordered.append(addr)
             parents[addr] = None
 
         last = block.lines[-1] if block.lines else None
-        mnemonic = str(last).split()[0] if last else ""
+        mnemonic = _instruction_mnemonic(last) if last is not None else ""
         is_call = mnemonic == "CALL"
+        is_ret = mnemonic in ("RET", "RETN", "RETF", "RETFQ", "RETFD")
         is_jcc = (
             (mnemonic.startswith("J") and mnemonic not in ("JMP", "JMPF"))
             or mnemonic.startswith("LOOP")
@@ -688,7 +691,7 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             irblock = ircfg.blocks[block.loc_key]
             assignblks = irblock.assignblks
 
-            if is_call and call_mode != "fallthrough":
+            if is_call and call_mode in ("return", "stop"):
                 # The call instruction in miasm's lifter pushes a return
                 # address and updates RSP/RIP.  When we continue at the
                 # caller's return address (i.e. after the callee returned),
@@ -704,12 +707,56 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             logger.debug("Cannot lift block 0x%x: %s", addr, exc)
             new_state = state
 
-        next_addrs = [int(n) for n in nexts if n is not None]
+        next_addrs = [int(n) for n in block_nexts.get(addr, []) if n is not None]
         status = "other"
 
         if is_call:
             status = "call"
             if call_mode == "stop":
+                next_addrs = []
+            elif call_mode == "inline" and dst is not None:
+                callee_off = _get_offset(loc_db, dst)
+                if (callee_off is not None and image_range is not None and
+                        image_range[0] <= callee_off < image_range[1]):
+                    # Follow the callee with the post-call state (return
+                    # address is on the symbolic stack).  The caller's
+                    # fallthrough is reached when a RET resolves back to it.
+                    next_addrs = [callee_off]
+                else:
+                    # Indirect/external call: assume it returns normally with
+                    # the pre-call state.
+                    try:
+                        sb2 = engine_cls(lifter, image_getbytes=image_getbytes,
+                                         image_range=image_range)
+                        sb2.set_state(state)
+                        for assignblk in assignblks[:-1]:
+                            sb2.eval_updt_assignblk(assignblk)
+                        new_state = sb2.get_state()
+                    except Exception:
+                        pass
+            # else: default "return" and "fallthrough" keep the fallthrough
+            # successors.
+        elif is_ret and call_mode == "inline":
+            ret_off = _get_offset(loc_db, dst) if dst is not None else None
+            if ret_off is None and dst is not None:
+                # RET destination may still be a memory expression over the
+                # symbolic stack; try to evaluate it once more in new_state.
+                try:
+                    sb3 = engine_cls(lifter, image_getbytes=image_getbytes,
+                                     image_range=image_range)
+                    sb3.set_state(new_state)
+                    ret_val = sb3.eval_expr(dst)
+                    for _ in range(4):
+                        if not isinstance(ret_val, m2_expr.ExprMem):
+                            break
+                        ret_val = sb3.eval_expr(ret_val)
+                    ret_off = _get_offset(loc_db, ret_val)
+                except Exception:
+                    ret_off = None
+            if (ret_off is not None and image_range is not None and
+                    image_range[0] <= ret_off < image_range[1]):
+                next_addrs = [ret_off]
+            else:
                 next_addrs = []
         elif is_jcc and isinstance(dst, m2_expr.ExprCond):
             cond_value = None
