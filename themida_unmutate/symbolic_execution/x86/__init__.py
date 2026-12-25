@@ -71,23 +71,34 @@ def disassemble_and_simplify_functions(
         ir_blocks = {}
         for asm_block_for_ir in asm_cfg.blocks:
             last_line = asm_block_for_ir.lines[-1] if asm_block_for_ir.lines else None
-            if last_line is not None and _is_conditional_branch(last_line):
-                # Unresolved conditional branches still depend on the flags
-                # produced inside the block; the simplifier strips flags, so
-                # keep such blocks untouched (resolved branches are already
-                # replaced with unconditional JMP in the CFG builder).
-                flag_summaries[asm_block_for_ir.loc_key] = None
-                logger.debug("Block %s ends with conditional branch; keeping as is",
-                             asm_block_for_ir.loc_key)
-                continue
+            is_conditional_branch = (last_line is not None and
+                                     _is_conditional_branch(last_line))
             single_asmcfg = AsmCFG(miasm_ctx.loc_db)
             single_asmcfg.add_block(asm_block_for_ir)
             try:
                 single_ircfg = miasm_ctx.lifter.new_ircfg_from_asmcfg(single_asmcfg)
             except Exception as exc:
                 flag_summaries[asm_block_for_ir.loc_key] = None
-                logger.warning("Cannot lift block %s (%s); keeping it as is",
-                               asm_block_for_ir.loc_key, exc)
+                if is_conditional_branch:
+                    logger.debug("Block %s ends with conditional branch; keeping as is",
+                                 asm_block_for_ir.loc_key)
+                else:
+                    logger.warning("Cannot lift block %s (%s); keeping it as is",
+                                   asm_block_for_ir.loc_key, exc)
+                continue
+            if is_conditional_branch:
+                # Unresolved conditional branches still depend on the flags
+                # produced inside the block; the simplifier strips flags, so
+                # keep such blocks untouched (resolved branches are already
+                # replaced with unconditional JMP in the CFG builder).
+                if len(single_ircfg.blocks) == 1:
+                    flag_summaries[asm_block_for_ir.loc_key] = \
+                        _ir_block_flag_sequence(next(iter(single_ircfg.blocks.values())))
+                else:
+                    flag_summaries[asm_block_for_ir.loc_key] = \
+                        _conservative_ircfg_flag_summary(single_ircfg)
+                logger.debug("Block %s ends with conditional branch; keeping as is",
+                             asm_block_for_ir.loc_key)
                 continue
             if len(single_ircfg.blocks) > 1:
                 # Miasm splits the IR of instructions such as CMOVcc,
@@ -96,7 +107,8 @@ def disassemble_and_simplify_functions(
                 # single-instruction simplifier below only looks at the entry
                 # IR block and would lose the rest of the asm block, so keep
                 # such blocks untouched.
-                flag_summaries[asm_block_for_ir.loc_key] = None
+                flag_summaries[asm_block_for_ir.loc_key] = \
+                    _conservative_ircfg_flag_summary(single_ircfg)
                 logger.debug("Block %s has a split IR (%d blocks); keeping as is",
                              asm_block_for_ir.loc_key, len(single_ircfg.blocks))
                 continue
@@ -250,17 +262,21 @@ def disassemble_and_simplify_functions(
                             continue
 
                 logger.debug(modified_variables)
-                dead_free_lines = try_eliminate_dead_instructions(
-                    miasm_ctx, asm_block, ir_block, live_flags=live_flags)
-                if dead_free_lines is not None:
-                    asm_block.lines = dead_free_lines
                 folded_lines = try_fold_constant_runs(
                     miasm_ctx, asm_block, ir_block, live_flags=live_flags)
                 if folded_lines is not None:
                     asm_block.lines = folded_lines
                     continue
+                dead_free_lines = try_eliminate_dead_instructions(
+                    miasm_ctx, asm_block, ir_block, live_flags=live_flags)
                 if dead_free_lines is not None:
-                    logger.debug("Removed dead instructions; block kept partially simplified")
+                    asm_block.lines = dead_free_lines
+                    folded_lines = try_fold_constant_runs(
+                        miasm_ctx, asm_block, ir_block, live_flags=live_flags)
+                    if folded_lines is not None:
+                        asm_block.lines = folded_lines
+                    else:
+                        logger.debug("Removed dead instructions; block kept partially simplified")
                     continue
                 logger.warning("Unsupported instruction or unmutated block found. "
                                "Block will be kept as is.")
@@ -327,6 +343,17 @@ def _collect_flag_names(expr, out: set) -> None:
         if expr.name in _FLAG_VAR_NAMES:
             out.add(expr.name)
         return
+    if isinstance(expr, m2_expr.ExprCond):
+        _collect_flag_names(expr.cond, out)
+        _collect_flag_names(expr.src1, out)
+        _collect_flag_names(expr.src2, out)
+        return
+    if isinstance(expr, m2_expr.ExprSlice):
+        _collect_flag_names(expr.arg, out)
+        return
+    if isinstance(expr, m2_expr.ExprMem):
+        _collect_flag_names(expr.ptr, out)
+        return
     for arg in getattr(expr, "args", ()):
         _collect_flag_names(arg, out)
 
@@ -353,6 +380,22 @@ def _ir_block_flag_sequence(ir_block) -> list:
                 _collect_flag_names(src, reads)
         sequence.append((frozenset(reads), frozenset(writes)))
     return sequence
+
+
+def _conservative_ircfg_flag_summary(ircfg) -> list:
+    """For blocks with split IR (kept as-is by the simplifier) return a
+    single pseudo-instruction summary: all flags referenced anywhere in the
+    IR are considered read, and no flag is considered killed.
+    """
+    reads = set()
+    for ir_block in ircfg.blocks.values():
+        for assignblk in getattr(ir_block, "assignblks", []):
+            for dst, src in assignblk.items():
+                if dst == src:
+                    continue
+                _collect_flag_names(dst, reads)
+                _collect_flag_names(src, reads)
+    return [(frozenset(reads), frozenset())]
 
 
 def _compute_live_out_flags(asm_cfg, flag_summaries: dict) -> dict:
