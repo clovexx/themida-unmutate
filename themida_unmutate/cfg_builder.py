@@ -14,8 +14,10 @@ evaluator for conditions that miasm's simplifier leaves symbolic, e.g.
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from collections import deque
 
 import miasm.expression.expression as m2_expr
 from miasm.core.asmblock import AsmCFG, AsmBlockBad, AsmConstraint
@@ -267,8 +269,13 @@ def _condition_value(expr) -> int | None:
 # misaligned/decoy data decoded as code).  A real x86-64 mutated block cannot
 # legitimately contain them.
 _INVALID_X64_MNEMONICS = {
+    # Invalid or illegal in 64-bit mode.
     "AAA", "AAS", "AAD", "AAM", "DAA", "DAS", "INTO", "SALC",
-    "BOUND", "ARPL", "LES", "LDS",
+    "BOUND", "ARPL", "LES", "LDS", "LSS", "LFS", "LGS",
+    "IRET", "IRETD", "IRETQ", "RETF", "RETFQ", "RETFD",
+    # Privileged/invalid in normal user-mode code; appear in decoy garbage.
+    "INT", "IN", "OUT", "INS", "OUTS", "INSB", "INSW", "INSD",
+    "OUTSB", "OUTSW", "OUTSD", "HLT", "CLI", "STI",
     # Short-only control transfers are characteristic of garbage/decoy code in
     # this mutation layer; they also cannot be relocated by miasm's rebuilder.
     "LOOP", "LOOPE", "LOOPNE", "LOOPEW", "LOOPED", "LOOPNE", "JCXZ", "JECXZ", "JRCXZ",
@@ -319,6 +326,87 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _parse_int(value) -> int:
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    try:
+        return int(text, 0)
+    except ValueError:
+        # Allow bare hexadecimal values (e.g. register dumps without "0x").
+        return int(text, 16)
+
+
+def _parse_init_regs(value) -> dict[str, int]:
+    """Parse initial register seeds.
+
+    Accepts a dict, a JSON object/string (``{"RAX": "0x..."}``), a path to a
+    JSON file prefixed with ``@``, or ``"RAX=0x...,RSP=..."``.
+    """
+    if not value:
+        return {}
+    if isinstance(value, dict):
+        return {str(k).upper(): _parse_int(v) for k, v in value.items()}
+    text = str(value).strip()
+    if text.startswith("@"):
+        with open(text[1:], "r", encoding="utf-8") as fh:
+            text = fh.read().strip()
+    if text.startswith("{"):
+        data = json.loads(text)
+        return {str(k).upper(): _parse_int(v) for k, v in data.items()}
+    out = {}
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, raw = part.partition("=")
+        if not sep:
+            raise ValueError("invalid init_regs item %r" % part)
+        out[name.strip().upper()] = _parse_int(raw)
+    return out
+
+
+def _parse_init_mem(value) -> list[tuple[int, bytes]]:
+    """Parse initial memory seeds.
+
+    Accepts a list of ``(addr, bytes|hexstr)`` pairs, a JSON structure
+    ``{"regions": [{"addr": ..., "hex": "..."}]}``, or a path to such a JSON
+    file (plain path or prefixed with ``@``).
+    """
+    if not value:
+        return []
+    data = value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("@"):
+            path = text[1:]
+        elif os.path.exists(text):
+            path = text
+        else:
+            path = None
+        if path is not None:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        else:
+            data = json.loads(text)
+    if isinstance(data, dict):
+        data = data.get("regions", [])
+    regions = []
+    for item in data:
+        if isinstance(item, dict):
+            addr = _parse_int(item["addr"])
+            raw = item.get("hex", item.get("data"))
+        else:
+            addr = _parse_int(item[0])
+            raw = item[1]
+        if isinstance(raw, str):
+            blob = bytes.fromhex(raw)
+        else:
+            blob = bytes(raw)
+        regions.append((addr, blob))
+    return regions
+
+
 def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     """Build a symbolic-pruned ``AsmCFG`` starting at ``start_addr``.
 
@@ -326,6 +414,14 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
       call_mode: "return" (default), "fallthrough", "stop"
       unknown_policy: "both" (default), "fallthrough", "taken"
       max_blocks (default 2000), time_limit seconds (default 30)
+      init_regs: dict / JSON / "RAX=0x...,..." initial register state
+      init_mem: list of (addr, bytes) or JSON file initial memory contents
+
+    The analysis is a worklist fixed point: when a block is reached through
+    several paths, its incoming symbolic states are merged (only values equal
+    on all paths are kept), and the block is re-processed if the merged state
+    changed.  This keeps branch pruning sound on joins instead of trusting the
+    first path that happens to reach the block.
     """
     loc_db = miasm_ctx.loc_db
     mdis = miasm_ctx.mdis
@@ -335,17 +431,36 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
     unknown_policy = overrides.get("unknown_policy", os.environ.get("THEMIDA_CFG_UNKNOWN_POLICY", "both"))
     max_blocks = overrides.get("max_blocks", _env_int("THEMIDA_CFG_MAX_BLOCKS", 2000))
     time_limit = overrides.get("time_limit", _env_float("THEMIDA_CFG_TIME_LIMIT", 30.0))
+    init_regs = _parse_init_regs(overrides.get("init_regs", os.environ.get("THEMIDA_CFG_INIT_REGS")))
+    init_mem = _parse_init_mem(overrides.get("init_mem", os.environ.get("THEMIDA_CFG_INIT_MEM")))
     if call_mode not in ("return", "fallthrough", "stop"):
         raise ValueError("invalid call_mode %r" % call_mode)
     if unknown_policy not in ("both", "fallthrough", "taken"):
         raise ValueError("invalid unknown_policy %r" % unknown_policy)
 
-    todo = [(start_addr, SymbolicExecutionEngine(lifter).get_state(), None)]
-    seen = set()
+    init_se = SymbolicExecutionEngine(lifter)
+    for reg_name, value in init_regs.items():
+        size = 64 if reg_name.startswith("R") else 32
+        init_se.symbols[m2_expr.ExprId(reg_name, size)] = m2_expr.ExprInt(
+            value & _mask(size), size
+        )
+    for base_addr, blob in init_mem:
+        for offset, byte in enumerate(blob):
+            init_se.symbols[
+                m2_expr.ExprMem(m2_expr.ExprInt(base_addr + offset, 64), 8)
+            ] = m2_expr.ExprInt(byte, 8)
+    init_state = init_se.get_state()
+
+    entry_states = {start_addr: init_state}
+    dirty = {start_addr}
+    todo = deque([start_addr])
+    attempted_bad = set()
     blocks_by_addr = {}
     edges = {}
     parents = {}
     ordered = []
+    block_status = {}
+    sample_by_addr = {}
     stats = {
         "blocks": 0,
         "bad": 0,
@@ -355,6 +470,8 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
         "calls": 0,
         "block_limit": False,
         "time_limit": False,
+        "reprocess": 0,
+        "unresolved_samples": [],
     }
     started = time.time()
 
@@ -374,39 +491,53 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             )
             break
 
-        addr, state, parent = todo.pop(0)
-        if addr in seen:
+        addr = todo.popleft()
+        if addr not in dirty:
             continue
-        seen.add(addr)
-
-        try:
-            block, nexts = mdis._dis_block(addr, set())
-        except Exception:
-            stats["bad"] += 1
-            continue
-        if isinstance(block, AsmBlockBad):
-            stats["bad"] += 1
+        dirty.discard(addr)
+        state = entry_states.get(addr)
+        if state is None:
             continue
 
-        if _block_is_decoy(block):
-            stats["bad"] += 1
-            logger.debug("Skipping decoy-looking block 0x%x", addr)
-            continue
+        if addr in blocks_by_addr:
+            block = blocks_by_addr[addr]
+            stats["reprocess"] += 1
+        else:
+            if addr in attempted_bad:
+                continue
+            try:
+                block, nexts = mdis._dis_block(addr, set())
+            except Exception:
+                attempted_bad.add(addr)
+                stats["bad"] += 1
+                continue
+            if isinstance(block, AsmBlockBad):
+                attempted_bad.add(addr)
+                stats["bad"] += 1
+                continue
 
-        # Blocks containing instructions unsupported by the lifter are unusable
-        # for unmutating; if encountered on a branch, treat them as decoy.
-        try:
-            check_cfg = AsmCFG(loc_db)
-            check_cfg.add_block(block)
-            lifter.new_ircfg_from_asmcfg(check_cfg)
-        except Exception:
-            stats["bad"] += 1
-            logger.debug("Skipping un-liftable block 0x%x", addr)
-            continue
+            if _block_is_decoy(block):
+                attempted_bad.add(addr)
+                stats["bad"] += 1
+                logger.debug("Skipping decoy-looking block 0x%x", addr)
+                continue
 
-        ordered.append(addr)
-        blocks_by_addr[addr] = block
-        parents[addr] = parent
+            # Blocks containing instructions unsupported by the lifter are
+            # unusable for unmutating; if encountered on a branch, treat them
+            # as decoy.
+            try:
+                check_cfg = AsmCFG(loc_db)
+                check_cfg.add_block(block)
+                lifter.new_ircfg_from_asmcfg(check_cfg)
+            except Exception:
+                attempted_bad.add(addr)
+                stats["bad"] += 1
+                logger.debug("Skipping un-liftable block 0x%x", addr)
+                continue
+
+            blocks_by_addr[addr] = block
+            ordered.append(addr)
+            parents[addr] = None
 
         last = block.lines[-1] if block.lines else None
         mnemonic = str(last).split()[0] if last else ""
@@ -433,12 +564,8 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
                 # caller's return address (i.e. after the callee returned),
                 # those side effects are no longer present.  Apply only the
                 # instructions preceding the call.
-                if assignblks and assignblks[-1].instr is last:
-                    for assignblk in assignblks[:-1]:
-                        sb.eval_updt_assignblk(assignblk)
-                else:
-                    for assignblk in assignblks[:-1]:
-                        sb.eval_updt_assignblk(assignblk)
+                for assignblk in assignblks[:-1]:
+                    sb.eval_updt_assignblk(assignblk)
                 dst = None
             else:
                 dst = sb.eval_updt_irblock(irblock)
@@ -448,45 +575,77 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             new_state = state
 
         next_addrs = [int(n) for n in nexts if n is not None]
+        status = "other"
 
         if is_call:
-            stats["calls"] += 1
+            status = "call"
             if call_mode == "stop":
                 next_addrs = []
         elif is_jcc and isinstance(dst, m2_expr.ExprCond):
             cond_value = None
             if dst.cond.is_int():
                 cond_value = int(dst.cond) != 0
-                stats["resolved"] += 1
+                status = "resolved"
             else:
                 cond_value = _condition_value(dst.cond)
                 if cond_value is not None:
-                    stats["resolved"] += 1
-                    stats["resolved_kb"] += 1
+                    status = "resolved_kb"
 
             if cond_value is not None:
                 chosen = _get_offset(loc_db, dst.src1 if cond_value else dst.src2)
                 next_addrs = [chosen] if chosen is not None else []
             else:
-                stats["unresolved"] += 1
+                status = "unresolved"
+                taken = _get_offset(loc_db, dst.src1)
+                fallthrough = _get_offset(loc_db, dst.src2)
+                sample_by_addr[addr] = (addr, mnemonic, str(dst.cond), taken, fallthrough)
                 if unknown_policy == "fallthrough":
-                    chosen = _get_offset(loc_db, dst.src2)
+                    chosen = fallthrough
                     if chosen is not None:
                         next_addrs = [chosen]
                 elif unknown_policy == "taken":
-                    chosen = _get_offset(loc_db, dst.src1)
+                    chosen = taken
                     if chosen is not None:
                         next_addrs = [chosen]
         elif is_jcc and dst is not None and dst.is_int():
             chosen = _get_offset(loc_db, dst)
             if chosen is not None:
                 next_addrs = [chosen]
-                stats["resolved"] += 1
+                status = "resolved"
 
-        edges[addr] = next_addrs
+        block_status[addr] = status
+        old_edges = edges.get(addr, [])
+        merged_edges = list(old_edges)
         for nxt in next_addrs:
-            if nxt not in seen:
-                todo.append((nxt, new_state, addr))
+            if nxt not in merged_edges:
+                merged_edges.append(nxt)
+        edges[addr] = merged_edges
+
+        for nxt in next_addrs:
+            if nxt in entry_states:
+                merged = entry_states[nxt].merge(new_state)
+                if merged != entry_states[nxt]:
+                    entry_states[nxt] = merged
+                    dirty.add(nxt)
+                    todo.append(nxt)
+            else:
+                entry_states[nxt] = new_state
+                dirty.add(nxt)
+                todo.append(nxt)
+
+    # Compute statistics over unique blocks from their final branch status.
+    for addr in ordered:
+        st = block_status.get(addr, "other")
+        if st == "call":
+            stats["calls"] += 1
+        elif st == "resolved":
+            stats["resolved"] += 1
+        elif st == "resolved_kb":
+            stats["resolved"] += 1
+            stats["resolved_kb"] += 1
+        elif st == "unresolved":
+            stats["unresolved"] += 1
+    stats["unresolved_samples"] = list(sample_by_addr.values())[:100]
 
     # Keep only edges whose target was decoded and included in the CFG.
     valid_addrs = set(blocks_by_addr)
@@ -520,9 +679,9 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
 
     stats["blocks"] = len(ordered)
     logger.debug(
-        "Symbolic CFG 0x%x: blocks=%d resolved=%d (kb=%d) unresolved=%d calls=%d bad=%d",
+        "Symbolic CFG 0x%x: blocks=%d resolved=%d (kb=%d) unresolved=%d calls=%d bad=%d reprocess=%d",
         start_addr, stats["blocks"], stats["resolved"], stats["resolved_kb"],
-        stats["unresolved"], stats["calls"], stats["bad"],
+        stats["unresolved"], stats["calls"], stats["bad"], stats["reprocess"],
     )
     # Expose stats to callers/tests without changing AsmCFG's public API.
     asmcfg.symbolic_cfg_stats = stats
