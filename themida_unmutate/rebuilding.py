@@ -1,7 +1,8 @@
 from typing import Optional
 
 import lief
-from miasm.core.asmblock import AsmCFG, asm_resolve_final, bbl_simplifier
+import miasm.expression.expression as m2_expr
+from miasm.core.asmblock import AsmBlock, AsmCFG, asm_resolve_final, bbl_simplifier
 from miasm.core.interval import interval
 
 from themida_unmutate.miasm_utils import (MiasmContext, MiasmFunctionInterval, generate_code_redirect_patch,
@@ -31,6 +32,42 @@ def rebuild_simplified_binary(
     else:
         __rebuild_simplified_binary_in_new_section(miasm_ctx, func_addr_to_simplified_cfg, input_binary_path,
                                                    output_binary_path)
+
+
+def _clone_asmcfg(asmcfg: AsmCFG) -> AsmCFG:
+    """Shallow-clone blocks of an AsmCFG so graph simplification does not
+    mutate the caller's CFG."""
+    clone = AsmCFG(asmcfg.loc_db)
+    for block in asmcfg.blocks:
+        new_block = AsmBlock(asmcfg.loc_db, block.loc_key)
+        new_block.lines = list(block.lines)
+        new_block.bto = set(block.bto)
+        clone.add_block(new_block)
+    clone.rebuild_edges()
+    return clone
+
+
+def _has_self_target_branch(asmcfg: AsmCFG) -> bool:
+    for block in asmcfg.blocks:
+        for line in block.lines:
+            for arg in getattr(line, "args", []):
+                for exprloc in m2_expr.get_expr_locs(arg):
+                    if exprloc.loc_key == block.loc_key:
+                        return True
+    return False
+
+
+def _simplify_cfg_safely(asmcfg: AsmCFG) -> AsmCFG:
+    """Run miasm's bbl_simplifier on a clone, falling back to the original CFG
+    if merging would turn a branch/call into a self-reference (which miasm's
+    assembler cannot encode after relocation)."""
+    try:
+        candidate = bbl_simplifier(_clone_asmcfg(asmcfg))
+    except Exception:
+        return asmcfg
+    if _has_self_target_branch(candidate):
+        return asmcfg
+    return candidate
 
 
 def _estimate_unmut_section_size(func_addr_to_simplified_cfg) -> int:
@@ -106,7 +143,7 @@ def __try_rebuild_in_new_section(
             func_addr_to_simplified_cfg.items():
         original_code_addr, simplified_asmcfg, _ = val
         # Simplify CFG further (by merging basic blocks when possible)
-        simplified_asmcfg = bbl_simplifier(simplified_asmcfg)
+        simplified_asmcfg = _simplify_cfg_safely(simplified_asmcfg)
 
         # Unpin blocks to be able to relocate the whole CFG
         head = func_heads[protected_func_addr]

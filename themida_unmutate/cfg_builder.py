@@ -630,14 +630,26 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
             if block.lines:
                 last_line = block.lines[-1]
                 last_mnemonic = _instruction_mnemonic(last_line)
-                if (last_mnemonic == "JMP" or
-                        (last_mnemonic.startswith("J") and last_mnemonic != "JMP")):
+                if (last_mnemonic == "JMP" or last_mnemonic.startswith("J") or
+                        last_mnemonic == "CALL"):
                     if getattr(last_line, "args", None):
-                        self_target = _get_offset(loc_db, last_line.args[0])
-                        if self_target == addr:
+                        target = _get_offset(loc_db, last_line.args[0])
+                        if last_mnemonic != "CALL" and target == addr:
                             attempted_bad.add(addr)
                             stats["bad"] += 1
                             logger.debug("Skipping self-loop decoy block 0x%x", addr)
+                            continue
+                        # Direct rel32 targets outside the PE image are
+                        # misaligned/garbage decoys (direct calls/jumps cannot
+                        # leave the image into anon/unmapped memory).
+                        if (target is not None and image_range is not None and
+                                not (image_range[0] <= target < image_range[1])):
+                            attempted_bad.add(addr)
+                            stats["bad"] += 1
+                            logger.debug(
+                                "Skipping block 0x%x with out-of-image target 0x%x",
+                                addr, target,
+                            )
                             continue
 
             # Blocks containing instructions unsupported by the lifter are
