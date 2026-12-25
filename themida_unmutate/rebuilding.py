@@ -241,18 +241,26 @@ def __rebuild_simplified_binary_in_place(
         # Associate original addr to simplified addr
         original_to_simplified[protected_func_addr] = original_code_addr
 
-    # Find Themida's section
-    mutated_func_addr = next(iter(original_to_simplified.values()))
-    themida_section = __section_from_virtual_address(pe_obj, mutated_func_addr)
-    assert themida_section is not None
-
-    # Overwrite Themida's section content
-    themida_section_base = pe_obj.imagebase + themida_section.virtual_address
-    new_content = bytearray(themida_section.content)
+    # Apply patches to every section they belong to.  A single mutated
+    # function can span multiple sections (e.g. `.HB8` and `.text`), so we
+    # must not assume that all blocks live in the section of the entry point.
+    section_updates: dict[int, tuple[object, int, bytearray]] = {}
     for addr, data in unmut_patches:
-        offset = addr - themida_section_base
+        section = __section_from_virtual_address(pe_obj, addr)
+        if section is None:
+            raise Exception(f"Patch address 0x{addr:x} is outside of any section")
+        section_id = section.virtual_address
+        if section_id not in section_updates:
+            section_updates[section_id] = (section, pe_obj.imagebase + section.virtual_address,
+                                           bytearray(section.content))
+        _, section_base, new_content = section_updates[section_id]
+        offset = addr - section_base
+        if offset < 0 or offset + len(data) > len(new_content):
+            raise Exception(f"Patch at 0x{addr:x} does not fit in section "
+                            f"0x{section.virtual_address:x}")
         new_content[offset:offset + len(data)] = data
-    themida_section.content = memoryview(new_content)
+    for section, _, new_content in section_updates.values():
+        section.content = memoryview(new_content)
 
     # Redirect functions to their simplified versions.  When the protected
     # code is rewritten in place at the same address (e.g. `--no-trampoline`),
