@@ -278,8 +278,12 @@ def disassemble_and_simplify_functions(
                     else:
                         logger.debug("Removed dead instructions; block kept partially simplified")
                     continue
-                logger.warning("Unsupported instruction or unmutated block found. "
-                               "Block will be kept as is.")
+                block_offset = miasm_ctx.loc_db.get_location_offset(asm_block.loc_key)
+                logger.warning(
+                    "Unsupported instruction or unmutated block found at 0x%x. "
+                    "Block will be kept as is.",
+                    block_offset if block_offset is not None else 0,
+                )
 
             except Exception as exc:
                 logger.warning("Cannot simplify block %s (%s); keeping it as is",
