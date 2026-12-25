@@ -91,6 +91,8 @@ def asm_resolve_final_in_place(loc_db: LocationDB,
     """Resolve and assemble @asmcfg into interval
     @dst_interval"""
 
+    asmcfg.drop_pending_edges()
+    asmcfg.drop_duplicate_next_edges()
     asmcfg.sanity_check()
 
     merge_cnext_constraints(asmcfg)
@@ -147,10 +149,15 @@ def merge_cnext_constraints(asmcfg: AsmCFG) -> None:
         cst_next = block.get_next()
         if cst_next is not None:
             next_block: m2_asmblock.AsmBlock = asmcfg.loc_key_to_block(cst_next)
-            # Block pointed to by "c_next" constraints should only contain a single
-            # JMP instruction
-            assert (len(next_block.lines) == 1)
-            assert (len(next_block.bto) == 1)
+            # The original simplifier expects c_next to point to a single-JMP
+            # trampoline block.  A normal CFG can have c_next pointing to a
+            # regular fallthrough block; in that case keep the constraint
+            # untouched (the blocks stay in place).
+            if next_block is None or len(next_block.lines) != 1 or len(next_block.bto) != 1:
+                continue
+            next_line = next_block.lines[0]
+            if not str(next_line).startswith("JMP"):
+                continue
 
             # Replace "c_next" constraint with a "c_to" constraints taken from the
             # next instruction

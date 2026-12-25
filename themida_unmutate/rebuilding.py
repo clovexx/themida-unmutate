@@ -33,6 +33,16 @@ def rebuild_simplified_binary(
                                                    output_binary_path)
 
 
+def _estimate_unmut_section_size(func_addr_to_simplified_cfg) -> int:
+    """Conservative upper bound for the reassembled code size."""
+    total = 16 * len(func_addr_to_simplified_cfg)
+    for _, (_, simplified_asmcfg, _) in func_addr_to_simplified_cfg.items():
+        for block in simplified_asmcfg.blocks:
+            total += 16
+            total += 16 * len(block.lines)
+    return total
+
+
 def __rebuild_simplified_binary_in_new_section(
     miasm_ctx: MiasmContext,
     func_addr_to_simplified_cfg: dict[int, tuple[int, AsmCFG, MiasmFunctionInterval]],
@@ -43,19 +53,50 @@ def __rebuild_simplified_binary_in_new_section(
     Reassemble functions' `AsmCFG` and rewrite the input binary with simplified
     machine code in a new code section.
     """
+    func_heads = {
+        addr: miasm_ctx.loc_db.get_offset_location(val[0])
+        for addr, val in func_addr_to_simplified_cfg.items()
+    }
+    section_size = max(NEW_SECTION_MAX_SIZE, _estimate_unmut_section_size(func_addr_to_simplified_cfg))
+    last_error: Optional[RuntimeError] = None
+    for _ in range(6):
+        try:
+            __try_rebuild_in_new_section(
+                miasm_ctx, func_addr_to_simplified_cfg, func_heads, input_binary_path,
+                output_binary_path, section_size,
+            )
+            return
+        except RuntimeError as exc:
+            if "enough space" not in str(exc):
+                raise
+            last_error = exc
+            section_size *= 2
+    assert last_error is not None
+    raise last_error
+
+
+def __try_rebuild_in_new_section(
+    miasm_ctx: MiasmContext,
+    func_addr_to_simplified_cfg: dict[int, tuple[int, AsmCFG, MiasmFunctionInterval]],
+    func_heads: dict[int, object],
+    input_binary_path: str,
+    output_binary_path: str,
+    section_size: int,
+) -> None:
     # Open the target binary with LIEF
     pe_obj = lief.PE.parse(input_binary_path)
     if pe_obj is None:
         raise Exception(f"Failed to parse PE '{input_binary_path}'")
 
     # Create a new code section
-    unmut_section = lief.PE.Section([0] * NEW_SECTION_MAX_SIZE, NEW_SECTION_NAME,
+    unmut_section = lief.PE.Section([0] * section_size, NEW_SECTION_NAME,
                                     lief.PE.Section.CHARACTERISTICS.CNT_CODE.value
                                     | lief.PE.Section.CHARACTERISTICS.MEM_READ.value
                                     | lief.PE.Section.CHARACTERISTICS.MEM_EXECUTE.value)
     pe_obj.add_section(unmut_section)
     unmut_section = pe_obj.get_section(NEW_SECTION_NAME)
     unmut_section_base = pe_obj.imagebase + unmut_section.virtual_address
+    unmut_section_end = unmut_section_base + unmut_section.virtual_size
 
     # Reassemble simplified AsmCFGs
     original_to_simplified: dict[int, int] = {}
@@ -68,9 +109,10 @@ def __rebuild_simplified_binary_in_new_section(
         simplified_asmcfg = bbl_simplifier(simplified_asmcfg)
 
         # Unpin blocks to be able to relocate the whole CFG
-        head = miasm_ctx.loc_db.get_offset_location(original_code_addr)
+        head = func_heads[protected_func_addr]
         for ir_block in simplified_asmcfg.blocks:
-            miasm_ctx.loc_db.unset_location_offset(ir_block.loc_key)
+            if miasm_ctx.loc_db.get_location_offset(ir_block.loc_key) is not None:
+                miasm_ctx.loc_db.unset_location_offset(ir_block.loc_key)
 
         # Relocate the function's entry block
         miasm_ctx.loc_db.set_location_offset(head, unmut_section_base + next_min_offset_for_asm)
@@ -80,7 +122,7 @@ def __rebuild_simplified_binary_in_new_section(
             miasm_ctx.mdis.arch,
             simplified_asmcfg,
             dst_interval=interval([(unmut_section_base + next_min_offset_for_asm,
-                                    unmut_section_base + unmut_section.virtual_size - next_min_offset_for_asm)]))
+                                    unmut_section_end)]))
 
         # Merge patches into the patch list
         for patch in new_section_patches.items():
@@ -175,26 +217,32 @@ def __rebuild_simplified_binary_in_place(
         new_content[offset:offset + len(data)] = data
     themida_section.content = memoryview(new_content)
 
-    # Redirect functions to their simplified versions
+    # Redirect functions to their simplified versions.  When the protected
+    # code is rewritten in place at the same address (e.g. `--no-trampoline`),
+    # no redirect is needed -- and a JMP to itself would clobber the rewritten
+    # entry.
     protected_function_addrs = func_addr_to_simplified_cfg.keys()
     unmut_jmp_patches: list[tuple[int, bytes]] = []
     for target_addr in protected_function_addrs:
         # Generate a single-block AsmCFG with a JMP to the simplified version
         simplified_func_addr = original_to_simplified[target_addr]
+        if simplified_func_addr == target_addr:
+            continue
         unmut_jmp_patch = generate_code_redirect_patch(miasm_ctx, target_addr, simplified_func_addr)
         unmut_jmp_patches.append(unmut_jmp_patch)
 
-    # Find the section containing the original function
-    text_section = __section_from_virtual_address(pe_obj, next(iter(protected_function_addrs)))
-    assert text_section is not None
+    if unmut_jmp_patches:
+        # Find the section containing the original function
+        text_section = __section_from_virtual_address(pe_obj, next(iter(protected_function_addrs)))
+        assert text_section is not None
 
-    # Apply patches
-    text_section_base = pe_obj.imagebase + text_section.virtual_address
-    text_section_bytes = bytearray(text_section.content)
-    for addr, data in unmut_jmp_patches:
-        offset = addr - text_section_base
-        text_section_bytes[offset:offset + len(data)] = data
-    text_section.content = memoryview(text_section_bytes)
+        # Apply patches
+        text_section_base = pe_obj.imagebase + text_section.virtual_address
+        text_section_bytes = bytearray(text_section.content)
+        for addr, data in unmut_jmp_patches:
+            offset = addr - text_section_base
+            text_section_bytes[offset:offset + len(data)] = data
+        text_section.content = memoryview(text_section_bytes)
 
     # Invoke the builder
     builder = lief.PE.Builder(pe_obj)

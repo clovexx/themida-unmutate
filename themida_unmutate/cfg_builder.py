@@ -282,11 +282,27 @@ _INVALID_X64_MNEMONICS = {
 }
 
 
-def _block_is_decoy(block) -> bool:
-    for line in block.lines:
-        mnemonic = str(line).split()[0].upper() if str(line).strip() else ""
+_INSTRUCTION_PREFIXES = {
+    "REP", "REPE", "REPZ", "REPNE", "REPNZ", "LOCK",
+    "XACQUIRE", "XRELEASE",
+}
+
+
+def _instruction_mnemonic(line) -> str:
+    tokens = str(line).split() if str(line).strip() else []
+    for token in tokens:
+        mnemonic = token.upper()
         if "." in mnemonic:
             mnemonic = mnemonic.split(".")[0]
+        if mnemonic in _INSTRUCTION_PREFIXES:
+            continue
+        return mnemonic
+    return ""
+
+
+def _block_is_decoy(block) -> bool:
+    for line in block.lines:
+        mnemonic = _instruction_mnemonic(line)
         if mnemonic in _INVALID_X64_MNEMONICS:
             return True
         # PUSH/POP of DS/ES/SS are invalid in 64-bit mode.
@@ -608,6 +624,21 @@ def build_asmcfg(miasm_ctx, start_addr: int, **overrides) -> AsmCFG:
                 stats["bad"] += 1
                 logger.debug("Skipping decoy-looking block 0x%x", addr)
                 continue
+
+            # A conditional/unconditional branch that targets the block's own
+            # first instruction is a classic infinite-loop trap/decoy.
+            if block.lines:
+                last_line = block.lines[-1]
+                last_mnemonic = _instruction_mnemonic(last_line)
+                if (last_mnemonic == "JMP" or
+                        (last_mnemonic.startswith("J") and last_mnemonic != "JMP")):
+                    if getattr(last_line, "args", None):
+                        self_target = _get_offset(loc_db, last_line.args[0])
+                        if self_target == addr:
+                            attempted_bad.add(addr)
+                            stats["bad"] += 1
+                            logger.debug("Skipping self-loop decoy block 0x%x", addr)
+                            continue
 
             # Blocks containing instructions unsupported by the lifter are
             # unusable for unmutating; if encountered on a branch, treat them
